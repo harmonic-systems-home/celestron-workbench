@@ -30,6 +30,7 @@ struct MoonMosaicApp: App {
         Window("Simulator", id: "simulator") {
             SimulatorView(model: model, sim: model.simulator)
                 .frame(minWidth: 820, minHeight: 560)
+                .preferredColorScheme(.dark)
         }
         .defaultSize(width: 980, height: 680)
     }

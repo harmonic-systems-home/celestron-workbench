@@ -484,8 +484,24 @@ final class AppModel {
         if !simulate {
             clock = realTime
         } else if let moment {
-            clock = Self.clock(from: moment.time)
-            say("Rehearsing at the scene's moment: \(moment.time.formatted(date: .abbreviated, time: .shortened))\(moment.site == nil ? " from this site" : "").")
+            // A scene without its place rehearses from this site, where the
+            // Moon may be down at the scene's moment (2026-11-23: Orient Moon
+            // failed with the Moon below 5°); then the nearest time within
+            // half a day that it is high here, so the phase barely changes.
+            let here = Ephemeris.moon(at: moment.time, from: site).horizontal.altDeg
+            if moment.site == nil, here < 15 {
+                let t = Self.nearestMoonHigh(to: moment.time, site: site)
+                clock = Self.clock(from: t)
+                let hours = t.timeIntervalSince(moment.time) / 3600
+                let then = moment.time.formatted(date: .abbreviated, time: .shortened)
+                let alt = Ephemeris.moon(at: t, from: site).horizontal.altDeg
+                say(String(
+                    format: "The Moon is %.0f° up here at the scene's moment (%@); rehearsing %.1f h %@, with the Moon %.0f° up.",
+                    here, then, abs(hours), hours < 0 ? "earlier" : "later", alt))
+            } else {
+                clock = Self.clock(from: moment.time)
+                say("Rehearsing at the scene's moment: \(moment.time.formatted(date: .abbreviated, time: .shortened))\(moment.site == nil ? " from this site" : "").")
+            }
         } else {
             switch simulator.rehearseAt {
             case .now: clock = realTime
@@ -498,7 +514,7 @@ final class AppModel {
             // A daytime or twilight rehearsal gets a bright sky to match (the
             // Sky slider in the simulator window changes it).
             let t = clock()
-            let sunAlt = Ephemeris.horizontal(Ephemeris.sun(at: t), at: t, from: site).altDeg
+            let sunAlt = Ephemeris.horizontal(Ephemeris.sun(at: t), at: t, from: simSite).altDeg
             let level = sunAlt > 10 ? 0.25 : sunAlt > 0 ? 0.12 : sunAlt > -6 ? 0.03 : 0
             if level != simulator.skyLevel {
                 simulator.skyLevel = level
@@ -568,6 +584,21 @@ final class AppModel {
             t.addTimeInterval(900)
         }
         return nil
+    }
+
+    /// The time within 12 hours of `t` nearest to it with the Moon at least
+    /// 30° up here, else the time in that span with the Moon highest.
+    static func nearestMoonHigh(to t: Date, site: Site) -> Date {
+        var offsets: [Double] = [0]
+        for k in 1...48 { offsets += [Double(k) * 900, -Double(k) * 900] }
+        var best = (t, -90.0)
+        for dt in offsets {
+            let c = t.addingTimeInterval(dt)
+            let alt = Ephemeris.moon(at: c, from: site).horizontal.altDeg
+            if alt >= 30 { return c }
+            if alt > best.1 { best = (c, alt) }
+        }
+        return best.0
     }
 
     static func rehearsalClock(site: Site) -> @Sendable () -> Date {

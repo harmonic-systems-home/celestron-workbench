@@ -2,7 +2,7 @@ import AppKit
 import MoonMosaicCore
 import SwiftUI
 
-/// Dark red on black at night; ordinary colours by day.
+/// Dark red on black at night; the system's dark mode by day.
 struct Palette {
     let background: Color
     let panel: Color
@@ -73,7 +73,7 @@ struct ContentView: View {
         .background(palette.background)
         .foregroundStyle(palette.text)
         .font(.system(size: 13, design: .rounded))
-        .preferredColorScheme(model.isNight ? .dark : .light)
+        .preferredColorScheme(.dark)
         .onChange(of: model.showPreviewRequest) { panel = .preview }
         .sheet(isPresented: $model.showSettings) { SettingsView(model: model, palette: palette) }
         .alert(
@@ -691,17 +691,52 @@ struct ContentView: View {
     private var logPanel: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(model.log.enumerated()), id: \.offset) { i, line in
-                        Text(line).font(.system(size: 11, design: .monospaced)).id(i)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(8)
+                // One text, so a drag selects across lines to copy.
+                Text(LogStyle.text(model.log, palette: palette, night: model.isNight))
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                Color.clear.frame(height: 1).id("end")
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.panel))
-            .onChange(of: model.log.count) { _, n in proxy.scrollTo(n - 1, anchor: .bottom) }
+            .onChange(of: model.log.count) { proxy.scrollTo("end", anchor: .bottom) }
         }
+    }
+}
+
+/// The log's lines coloured by what they report: a step done or found
+/// green, a failure or alarm red, a warning orange (at night, failures in
+/// the bright red and the rest plain, to keep night vision).
+enum LogStyle {
+    enum Kind { case plain, good, warn, bad }
+
+    static func kind(_ line: String) -> Kind {
+        let bad = ["failed", "ALARM", "stopped in", "Too little", "Not enough", "Error", "error:"]
+        let warn = ["getting low", "doesn't check out", "only an edge", "couldn't", "can't", "No catalogue", "Warning"]
+        let good = [" done in", "Camera oriented", "Found the Moon", "Centre found", "Connected (", "Here: Moon at", "Captured", "Saved"]
+        if bad.contains(where: line.contains) { return .bad }
+        if warn.contains(where: line.contains) { return .warn }
+        if good.contains(where: line.contains) { return .good }
+        return .plain
+    }
+
+    static func text(_ lines: [String], palette: Palette, night: Bool) -> AttributedString {
+        var out = AttributedString()
+        for (i, line) in lines.enumerated() {
+            var a = AttributedString(i == lines.count - 1 ? line : line + "\n")
+            switch (kind(line), night) {
+            case (.bad, true): a.foregroundColor = palette.bright
+            case (_, true): a.foregroundColor = palette.text
+            case (.bad, false): a.foregroundColor = Color(red: 1, green: 0.38, blue: 0.35)
+            case (.warn, false): a.foregroundColor = .orange
+            case (.good, false): a.foregroundColor = Color(red: 0.35, green: 0.85, blue: 0.45)
+            case (.plain, false): a.foregroundColor = palette.text
+            }
+            out += a
+        }
+        return out
     }
 }
 
