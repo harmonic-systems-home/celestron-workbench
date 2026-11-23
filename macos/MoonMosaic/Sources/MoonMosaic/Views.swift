@@ -24,7 +24,7 @@ struct Palette {
 }
 
 struct ContentView: View {
-    @ObservedObject var model: AppModel
+    @Bindable var model: AppModel
     @State private var panel = Panel.camera
 
     enum Panel { case camera, focus, preview }
@@ -51,52 +51,20 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 // A fixed height, so the buttons below don't jump as
                 // lines (a move's progress, a step's detail) come and go.
-                statusPanel.frame(width: Self.leftWidth, height: 150, alignment: .top).clipped()
+                Scope { statusPanel }.frame(width: Self.leftWidth, height: 150, alignment: .top).clipped()
                 ScrollView(.vertical) {
-                    controls.frame(width: Self.leftWidth)
+                    Scope { controls }.frame(width: Self.leftWidth)
                 }
                 .scrollIndicators(.automatic)
             }
             .frame(width: Self.leftWidth)
             VStack(spacing: 10) {
-                if let alarm = model.linkAlarm { alarmBanner(alarm) }
-                flowStrip
-                imagePanel
+                Scope { if let alarm = model.linkAlarm { alarmBanner(alarm) } }
+                Scope { flowStrip }
+                Scope { imagePanel }
                 HStack(alignment: .top, spacing: 12) {
-                    // Finding and placing the Moon: the search's field (the
-                    // simulator's sky, or the search's map), with the camera's
-                    // frame and where Here puts the Moon. From Orient Camera
-                    // on: the Moon map, zoomed to the Moon, with the plan.
-                    // A click on the corner switch overrides until the next
-                    // phase.
-                    ZStack(alignment: .topTrailing) {
-                        if showMoonView, model.moonMap != nil {
-                            TileGrid(model: model, palette: palette)
-                        } else if model.simulator.attached {
-                            SkyMap(sim: model.simulator, steady: true, estimate: estimate)
-                                .background(Color.black)
-                                .nightRed(model.isNight)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                        } else if let progress = model.searchProgress {
-                            SearchMap(model: model, sim: model.simulator, progress: progress, estimate: estimate)
-                                .nightRed(model.isNight)
-                        } else {
-                            TileGrid(model: model, palette: palette)
-                        }
-                        if model.moonMap != nil {
-                            Button { mapOverride = !showMoonView } label: {
-                                Text(showMoonView ? "Sky view" : "Moon view")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .frame(width: 76, height: 20)
-                            }
-                            .buttonStyle(BigButton(palette: palette))
-                            .padding(6)
-                                .help("Switch until the next step changes it")
-                        }
-                    }
-                    .onChange(of: autoMoonView) { mapOverride = nil }
-                    .frame(width: 400, height: 250)
-                    logPanel
+                    Scope { pointingPanel }
+                    Scope { logPanel }
                 }
                 .frame(height: 250)
             }
@@ -118,6 +86,41 @@ struct ContentView: View {
         } message: {
             Text(model.diskWarning ?? "")
         }
+    }
+
+    /// The pointing panel: until the Moon is placed, the search's field
+    /// (the simulator's sky, or the search's map), with the camera's frame
+    /// and where Here puts the Moon; then the Moon map, zoomed to the Moon,
+    /// with the plan. A click on the corner switch overrides until the
+    /// next phase.
+    private var pointingPanel: some View {
+        ZStack(alignment: .topTrailing) {
+            if showMoonView, model.moonMap != nil {
+                TileGrid(model: model, palette: palette)
+            } else if model.simulator.attached {
+                SkyMap(sim: model.simulator, steady: true, estimate: estimate)
+                    .background(Color.black)
+                    .nightRed(model.isNight)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if let progress = model.searchProgress {
+                SearchMap(model: model, sim: model.simulator, progress: progress, estimate: estimate)
+                    .nightRed(model.isNight)
+            } else {
+                TileGrid(model: model, palette: palette)
+            }
+            if model.moonMap != nil {
+                Button { mapOverride = !showMoonView } label: {
+                    Text(showMoonView ? "Sky view" : "Moon view")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 76, height: 20)
+                }
+                .buttonStyle(BigButton(palette: palette))
+                .padding(6)
+                .help("Switch until the next step changes it")
+            }
+        }
+        .onChange(of: autoMoonView) { mapOverride = nil }
+        .frame(width: 400, height: 250)
     }
 
     /// The live frame's brightness (ADR 0022 amendment 7's Light readout):
@@ -708,7 +711,7 @@ struct ContentView: View {
 /// then as the camera sees it. While simulating it shows the truth (the
 /// simulated Moon and the real frame) and, dashed, where the model puts the Moon.
 struct TileGrid: View {
-    @ObservedObject var model: AppModel
+    var model: AppModel
     let palette: Palette
 
     var body: some View {
@@ -993,7 +996,7 @@ struct BigButton: ButtonStyle {
 }
 
 struct SettingsView: View {
-    @ObservedObject var model: AppModel
+    @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
     let palette: Palette
     @Environment(\.dismiss) private var dismiss
@@ -1138,8 +1141,8 @@ struct SettingsView: View {
 /// scene (from the scene library) and the rehearsal speed. Everything else
 /// is in the simulator window.
 struct SimulatorBox: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var sim: SimulatorModel
+    var model: AppModel
+    @Bindable var sim: SimulatorModel
     let palette: Palette
     @Environment(\.openWindow) private var openWindow
 
@@ -1208,6 +1211,14 @@ struct SkyEstimate: Equatable {
     /// The circle to draw (″) and its label.
     var drawnRadius: Double { centred ? radiusArcsec : 2 * radiusArcsec }
     var label: String { centred ? "Moon by Here" : "Moon somewhere in here" }
+}
+
+/// Runs its content in a view of its own, so the model values the content
+/// reads redraw only it, not the whole window (the Observation framework
+/// tracks reads per view body).
+struct Scope<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }
 
 extension View {

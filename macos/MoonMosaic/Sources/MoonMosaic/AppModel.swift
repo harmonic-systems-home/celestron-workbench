@@ -1,70 +1,72 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import Observation
 import MoonMosaicCore
 
 /// Everything the window shows and does (ADR 0019). Long operations run off
 /// the main thread; their results come back here.
 @MainActor
-final class AppModel: ObservableObject {
+@Observable
+final class AppModel {
     // Settings, kept between launches.
-    @Published var latitude: Double { didSet { save() } }
-    @Published var longitude: Double { didSet { save() } }
-    @Published var focalLengthMm: Double { didSet { save() } }
-    @Published var overlap: Double { didSet { save() } }
-    @Published var videoSeconds: Double { didSet { save() } }
-    @Published var exposureMs: Double {
+    var latitude: Double { didSet { save() } }
+    var longitude: Double { didSet { save() } }
+    var focalLengthMm: Double { didSet { save() } }
+    var overlap: Double { didSet { save() } }
+    var videoSeconds: Double { didSet { save() } }
+    var exposureMs: Double {
         didSet {
             save()
             applyCamera()
         }
     }
-    @Published var gain: Int {
+    var gain: Int {
         didSet {
             save()
             applyCamera()
         }
     }
     /// The survey that finds the Moon's centre (ADR 0019, amendment 1).
-    @Published var surveyExposureMs: Double {
+    var surveyExposureMs: Double {
         didSet {
             save()
             applySurvey()
         }
     }
-    @Published var surveyGain: Int {
+    var surveyGain: Int {
         didSet {
             save()
             applySurvey()
         }
     }
-    @Published var simulate: Bool { didSet { save() } }
+    var simulate: Bool { didSet { save() } }
     /// The simulated camera with the real mount (ADR 0022 amendment 7): the
     /// encoders point the simulated camera, so tracking, nudges and moves are
     /// tested for real, in daylight or cloud.
-    @Published var simulatedCamera: Bool { didSet { save() } }
+    var simulatedCamera: Bool { didSet { save() } }
     /// The simulator's controls (its own window).
     let simulator = SimulatorModel()
     /// Send this Mac's time and the site to the hand controller on connect.
-    @Published var setHandController: Bool { didSet { save() } }
+    var setHandController: Bool { didSet { save() } }
     /// "auto" (red from civil dusk to dawn at the site), "day" or "night".
-    @Published var paletteMode: String {
+    var paletteMode: String {
         didSet {
             save()
             updatePalette()
         }
     }
-    @Published var folder: URL { didSet { save() } }
+    var folder: URL { didSet { save() } }
     /// Search (ADR 0022): the pattern to run, and its coarseness. The step can
     /// be wider than the frame — the Moon's glow shows before its disk.
-    @Published var searchPattern: SearchPattern { didSet { save() } }
-    @Published var searchStepDeg: Double { didSet { save() } }
-    @Published var searchReachDeg: Double { didSet { save() } }
+    var searchPattern: SearchPattern { didSet { save() } }
+    var searchStepDeg: Double { didSet { save() } }
+    var searchReachDeg: Double { didSet { save() } }
     /// Test mode (ADR 0022): find a fixed target (the drainpipe) to exercise
     /// the search patterns and focus with no tracking. The reference altitude
     /// ties the encoder to the sky for the envelope, since there's no Moon to
     /// take it from — set the tube roughly there first.
-    @Published var testMode: Bool {
+    var testMode: Bool {
         didSet {
             save()
             // Swap the simulated target (drifting Moon ↔ fixed drainpipe) so
@@ -72,16 +74,16 @@ final class AppModel: ObservableObject {
             if connected, simulate { installSimProvider() }
         }
     }
-    @Published var testAltitudeDeg: Double { didSet { save() } }
+    var testAltitudeDeg: Double { didSet { save() } }
     /// The dark side's tiles (DarkTiles raw value): auto, include or omit.
     /// The glow beyond the sunlit limb the plan covers (″, 0 for none).
-    @Published var glowArcsec: Double {
+    var glowArcsec: Double {
         didSet {
             save()
             session?.setGlow(glowArcsec)
         }
     }
-    @Published var darkTilesMode: String {
+    var darkTilesMode: String {
         didSet {
             save()
             session?.setDarkTiles(DarkTiles(rawValue: darkTilesMode) ?? .auto)
@@ -89,7 +91,7 @@ final class AppModel: ObservableObject {
     }
     /// Sun avoidance (ADR 0022 amendment 7): the scope keeps at least this
     /// far from the Sun while it is up.
-    @Published var sunMinSeparationDeg: Double {
+    var sunMinSeparationDeg: Double {
         didSet {
             save()
             session?.setSunLimit(sunMinSeparationDeg)
@@ -97,7 +99,7 @@ final class AppModel: ObservableObject {
     }
     /// The sunrise/sunset override, for this run of the app only (never
     /// saved): a lower separation, 0 for off, nil for none.
-    @Published var sunOverrideDeg: Double? {
+    var sunOverrideDeg: Double? {
         didSet {
             session?.sun.overrideDeg = sunOverrideDeg
             guard sunOverrideDeg != oldValue else { return }
@@ -111,7 +113,7 @@ final class AppModel: ObservableObject {
     }
     /// The sky the search looks against ("auto": day while the Sun is up,
     /// else a clear night); each has its own trigger (Blob.Sky).
-    @Published var searchSky: String { didSet { save() } }
+    var searchSky: String { didSet { save() } }
     /// The session's site: a rehearsal of a scene taken elsewhere uses the
     /// scene's (whole-degree) place, so its Sun and Moon match the photo.
     var sessionSite: Site { session?.settings.site ?? Site(latitudeDeg: latitude, longitudeDeg: longitude) }
@@ -126,46 +128,46 @@ final class AppModel: ObservableObject {
 
     // State.
     /// The red night palette is showing.
-    @Published private(set) var isNight = true
+    private(set) var isNight = true
     private var paletteCheckedAt = Date.distantPast
-    @Published private(set) var connected = false {
+    private(set) var connected = false {
         didSet { keepAwake.isOn = connected }
     }
     private let keepAwake = KeepAwake(reason: "Connected to the mount")
-    @Published private(set) var mountState = "Not connected"
-    @Published private(set) var altitude: Double?
-    @Published private(set) var battery: MountSession.Battery?
+    private(set) var mountState = "Not connected"
+    private(set) var altitude: Double?
+    private(set) var battery: MountSession.Battery?
     /// "~60%, about 3 h left", or "Charging, 10.17 V".
-    @Published private(set) var batterySummary: String?
+    private(set) var batterySummary: String?
     /// Kept across reconnects, so the projection keeps its history.
     private var gauge = BatteryGauge()
     private var lastBatteryReadAt: Date?
     /// Why the mount is latched, while it is: the app then stops any motion,
     /// the keys' included, until Reset.
-    @Published private(set) var latchedReason: String?
-    @Published private(set) var busy: String?
-    @Published private(set) var log: [String] = []
-    @Published private(set) var plan: MosaicPlan?
+    private(set) var latchedReason: String?
+    private(set) var busy: String?
+    private(set) var log: [String] = []
+    private(set) var plan: MosaicPlan?
     /// The sunlit part's outline over the plan (plan pixels).
-    @Published private(set) var planOutline: [PixelOffset] = []
-    @Published private(set) var tileStates: [Int: TileState] = [:]
-    @Published private(set) var preview: MosaicPreview?
-    @Published private(set) var previewImage: CGImage?
-    @Published private(set) var liveImage: CGImage?
+    private(set) var planOutline: [PixelOffset] = []
+    private(set) var tileStates: [Int: TileState] = [:]
+    private(set) var preview: MosaicPreview?
+    private(set) var previewImage: CGImage?
+    private(set) var liveImage: CGImage?
     /// The live frame's brightness: peak, mean, clipped, lit, Moon in view.
-    @Published private(set) var frameStats: FrameStats?
+    private(set) var frameStats: FrameStats?
     /// The running (or last) search's pattern and progress, for its map.
-    @Published private(set) var searchProgress: SearchProgress?
+    private(set) var searchProgress: SearchProgress?
     /// What the running step is doing right now (its phase), if it says.
-    @Published private(set) var stepDetail: String?
+    private(set) var stepDetail: String?
     /// The mount's axis positions (degrees), as last read.
-    @Published private(set) var positionDeg: [Double]?
+    private(set) var positionDeg: [Double]?
     /// A long goto in progress: done fraction, seconds left, size, axis.
-    @Published private(set) var moveProgress: (fraction: Double, eta: Double?, degrees: Double, axis: String)?
+    private(set) var moveProgress: (fraction: Double, eta: Double?, degrees: Double, axis: String)?
     /// Frames going to disk now: what for, whether it's the product, how many.
-    @Published private(set) var savingNow: (text: String, product: Bool, frames: Int)?
+    private(set) var savingNow: (text: String, product: Bool, frames: Int)?
     /// The mount's tracking rates while it tracks (deg/s), else nil.
-    @Published private(set) var mountTrackingRates: [Double]?
+    private(set) var mountTrackingRates: [Double]?
 
     /// What the mount is doing about the sky, for the status line:
     /// tracking, drifting (tracking paused on purpose), moving, or not.
@@ -180,15 +182,15 @@ final class AppModel: ObservableObject {
     }
     /// The frame's middle at full resolution, its sharpness (averaged over
     /// the last few frames), and the best seen since the last reset.
-    @Published private(set) var focusImage: CGImage?
-    @Published private(set) var focusSharpness: Double?
-    @Published private(set) var bestFocus: Double = 0
+    private(set) var focusImage: CGImage?
+    private(set) var focusSharpness: Double?
+    private(set) var bestFocus: Double = 0
     /// A rolling sharpness trace for the focus line graph (ADR 0022), and
     /// whether the image has settled (touch-shake gone, only seeing left).
-    @Published private(set) var focusHistory: [FocusAssist.Sample] = []
-    @Published private(set) var focusSettled = false
+    private(set) var focusHistory: [FocusAssist.Sample] = []
+    private(set) var focusSettled = false
     /// Where the camera points on the Moon, for the Moon map: from Here on.
-    @Published private(set) var moonMap: MoonMap?
+    private(set) var moonMap: MoonMap?
     /// The aim's path over the last minute on the sky (″ from the Moon's
     /// centre), with when each point was passed.
     private var aimTrail: [SkyOffset] = []
@@ -197,43 +199,43 @@ final class AppModel: ObservableObject {
     private var aimTrailHere: Date?
     private var lastTruth: SkyOffset?
     private var lastModelMoon: PixelOffset?
-    @Published private(set) var hereSet = false
-    @Published private(set) var calibrated = false
-    @Published private(set) var centreFound = false
-    @Published private(set) var darkTiles = 0
+    private(set) var hereSet = false
+    private(set) var calibrated = false
+    private(set) var centreFound = false
+    private(set) var darkTiles = 0
     /// Capture progress: tiles finished of those asked for, and when the
     /// rest should be done (re-estimated as each tile finishes).
-    @Published private(set) var captureDone = 0
-    @Published private(set) var captureTotal = 0
-    @Published private(set) var finishAt: Date?
+    private(set) var captureDone = 0
+    private(set) var captureTotal = 0
+    private(set) var finishAt: Date?
     private var captureStarted = Date()
     /// Re-aiming at the Moon's centre every few seconds, to hold it in view
     /// (for focusing) when the mount isn't tracking.
-    @Published private(set) var holding = false
+    private(set) var holding = false
     private var holdTask: Task<Void, Never>?
     /// Follow mode (ADR 0022 amendment 7): tracking from Track on, nudges
     /// stay, Undo goes back.
-    @Published private(set) var following = false {
+    private(set) var following = false {
         didSet { if following != oldValue { runRecord?.tracking(following) } }
     }
-    @Published private(set) var undoDepth = 0
+    private(set) var undoDepth = 0
     private var followTask: Task<Void, Never>?
     private var followStop: Flag?
     /// The guided flow's steps: which are done, which is running, and each
     /// automated step's time against its estimate.
-    @Published private(set) var flowDone: Set<FlowStep> = []
-    @Published private(set) var flowActive: FlowStep?
+    private(set) var flowDone: Set<FlowStep> = []
+    private(set) var flowActive: FlowStep?
     /// Asks the main window to show the mosaic preview (after a capture).
-    @Published var showPreviewRequest = 0
+    var showPreviewRequest = 0
     private var holdStop: Flag?
     /// The hand controller has stopped answering (or answers slowly): it
     /// may have hung with a motor still running, which only cutting the
     /// mount's power stops. Beeps until silenced.
-    @Published private(set) var linkAlarm: LinkAlarm?
+    private(set) var linkAlarm: LinkAlarm?
     private var alarmBeeps: Timer? { didSet { alarmSounding = alarmBeeps != nil } }
-    @Published private(set) var alarmSounding = false
-    @Published var selected: Set<Int> = []
-    @Published var showSettings = false
+    private(set) var alarmSounding = false
+    var selected: Set<Int> = []
+    var showSettings = false
 
     private var mount: MountSession?
     private var camera: SharedCamera?
@@ -264,6 +266,7 @@ final class AppModel: ObservableObject {
     private let focusAid = FocusAssist()
     private var liveTask: Task<Void, Never>?
     private var pollTimer: Timer?
+    private var mapTimer: Timer?
     /// Simulate-only fake-sky anchor (ADR 0022 dry-run): where the tube
     /// started, when it connected, and the rehearsal clock. The live view's
     /// target sits off this, so the search has something to hunt for.
@@ -317,6 +320,11 @@ final class AppModel: ObservableObject {
         simulator.onMountFault = { [weak self] f in self?.injectMountFault(f) }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
+        }
+        // The Moon map follows the camera's frame ten times a second; only
+        // the pointing panel redraws for it.
+        mapTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateMoonMap() }
         }
     }
 
@@ -925,7 +933,7 @@ final class AppModel: ObservableObject {
     /// where it is; and a plain stop. Either ends it between stops.
     private let sawTarget = Flag()
     private let searchStop = Flag()
-    @Published private(set) var searching = false
+    private(set) var searching = false
     private var searchTask: Task<Void, Never>?
     /// A recentre is taking over from a search: it keeps `busy` while the old
     /// search winds down, so no other step slips in during the slew.
@@ -1363,7 +1371,7 @@ final class AppModel: ObservableObject {
 
     /// The low-disk warning on screen, with the tiles Start was asked for;
     /// the operator can capture anyway (the estimate may be wrong).
-    @Published var diskWarning: String?
+    var diskWarning: String?
     private var diskWarningTiles: [Int]?
 
     /// Free space where `url` lives, in bytes.
@@ -1593,10 +1601,11 @@ final class AppModel: ObservableObject {
         // mount's axes are read at slightly different moments, and during a
         // move at 1.5°/s that put the model's Moon degrees off for a moment
         // (2026-11-22: the map zoomed far out near the survey's end). While
-        // moving, the last still value holds.
+        // moving (more than 1% of a frame in a tick), the last still value
+        // holds.
         var modelMoon = lastModelMoon
         if let truth {
-            let still = lastTruth.map { hypot(truth.x - $0.x, truth.y - $0.y) < 0.05 * Double(w) * m.arcsecPerPixel } ?? false
+            let still = lastTruth.map { hypot(truth.x - $0.x, truth.y - $0.y) < 0.01 * Double(w) * m.arcsecPerPixel } ?? false
             if still || lastModelMoon == nil {
                 modelMoon = px(SkyOffset(x: truth.x - aim.x, y: truth.y - aim.y))
                 lastModelMoon = modelMoon
@@ -1645,7 +1654,6 @@ final class AppModel: ObservableObject {
             for m in s.messages { say(m) }
             checkLink(s)
         }
-        updateMoonMap()
     }
 
     /// Warns once each time the battery's level byte falls to 1, and sounds

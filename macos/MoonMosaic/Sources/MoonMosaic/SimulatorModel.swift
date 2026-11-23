@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import MoonMosaicCore
 import SwiftUI
 
@@ -7,7 +8,8 @@ import SwiftUI
 /// simulator stands in for (optics, focus knob, scene, sky and air), random
 /// scenarios from a seed, and the truth for the wide sky view.
 @MainActor
-final class SimulatorModel: ObservableObject {
+@Observable
+final class SimulatorModel {
     enum OpticsPreset: String, CaseIterable, Identifiable {
         case sct8 = "8″ SCT, ASI662MC, diagonal"
         case sct8Straight = "8″ SCT, ASI662MC, no diagonal"
@@ -47,22 +49,22 @@ final class SimulatorModel: ObservableObject {
         var id: String { rawValue }
     }
 
-    @Published private(set) var attached = false
-    @Published var preset: OpticsPreset = .sct8 { didSet { applyOptics() } }
-    @Published var cameraRotationDeg: Double = 0 { didSet { applyOptics() } }
-    @Published var sceneChoice: SceneChoice = .tonight { didSet { applyScene() } }
-    @Published var phaseAngleDeg: Double = 60
-    @Published private(set) var sceneFile: URL?
-    @Published private(set) var sceneNote = ""
+    private(set) var attached = false
+    var preset: OpticsPreset = .sct8 { didSet { applyOptics() } }
+    var cameraRotationDeg: Double = 0 { didSet { applyOptics() } }
+    var sceneChoice: SceneChoice = .tonight { didSet { applyScene() } }
+    var phaseAngleDeg: Double = 60
+    private(set) var sceneFile: URL?
+    private(set) var sceneNote = ""
     /// A folder of scene images (with optional `<image>.json` sidecars),
     /// kept in the private data folder: chosen once, remembered here.
-    @Published private(set) var libraryFolder: URL? =
+    private(set) var libraryFolder: URL? =
         UserDefaults.standard.string(forKey: "simSceneLibrary").map { URL(fileURLWithPath: $0) }
-    @Published private(set) var library: [URL] = []
+    private(set) var library: [URL] = []
     /// Each library scene's name for the picker: phase, place, date.
-    @Published private(set) var libraryNames: [URL: String] = [:]
-    @Published var libraryScene: URL? { didSet { if sceneChoice == .library, oldValue != libraryScene { applyScene() } } }
-    @Published private(set) var loadingScene = false
+    private(set) var libraryNames: [URL: String] = [:]
+    var libraryScene: URL? { didSet { if sceneChoice == .library, oldValue != libraryScene { applyScene() } } }
+    private(set) var loadingScene = false
     /// The chosen library scene's time and place, which set the simulated
     /// sky at the next Connect: the ephemeris then matches the image.
     /// When a rehearsal runs (the simulated mount's sky).
@@ -73,7 +75,7 @@ final class SimulatorModel: ObservableObject {
         case now = "Now"
         var id: String { rawValue }
     }
-    @Published var rehearseAt: RehearseAt = .scene
+    var rehearseAt: RehearseAt = .scene
 
     var sceneMomentPlace: String? {
         libraryScene.flatMap { MoonScene.Info.sidecar(for: $0)?.place }
@@ -84,41 +86,41 @@ final class SimulatorModel: ObservableObject {
         let site = info.latitude.flatMap { lat in info.longitude.map { Site(latitudeDeg: lat, longitudeDeg: $0) } }
         return (t, site)
     }
-    @Published var seeingArcsec: Double = 2.5 { didSet { applyConditions() } }
-    @Published var skyLevel: Double = 0 { didSet { applyConditions() } }
+    var seeingArcsec: Double = 2.5 { didSet { applyConditions() } }
+    var skyLevel: Double = 0 { didSet { applyConditions() } }
     /// The bright sky's colour (linear, green 1).
     var skyColour: [Double] = SimulatorModel.daySkyColour { didSet { applyConditions() } }
     /// A clear daytime sky, roughly (linear sRGB, green 1).
     static let daySkyColour: [Double] = [0.55, 1, 1.6]
-    @Published var transmission: Double = 1 { didSet { applyConditions() } }
-    @Published var glowLevel: Double = 0.0001 { didSet { applyConditions() } }
-    @Published var shakeArcsec: Double = 20 { didSet { applyConditions() } }
+    var transmission: Double = 1 { didSet { applyConditions() } }
+    var glowLevel: Double = 0.0001 { didSet { applyConditions() } }
+    var shakeArcsec: Double = 20 { didSet { applyConditions() } }
     /// Shimmer: parts of the image moving against each other, arcseconds RMS.
-    @Published var shimmerArcsec: Double = 0.6 { didSet { applyConditions() } }
+    var shimmerArcsec: Double = 0.6 { didSet { applyConditions() } }
     /// The real Moon sliding against the ephemeris, as a mount not level
     /// makes it (″/s on the sky, and its direction from straight up).
-    @Published var slideArcsecPerSec: Double = 0 { didSet { applySlide() } }
-    @Published var slideDirectionDeg: Double = 45 { didSet { applySlide() } }
+    var slideArcsecPerSec: Double = 0 { didSet { applySlide() } }
+    var slideDirectionDeg: Double = 45 { didSet { applySlide() } }
     private func applySlide() {
         let a = slideDirectionDeg * .pi / 180
         truth.setSlide(x: slideArcsecPerSec * sin(a), y: slideArcsecPerSec * cos(a))
     }
-    @Published var seed: UInt64 = 1
+    var seed: UInt64 = 1
     /// Where the Moon starts, from the mount's position at connect (degrees
     /// of azimuth and altitude axis).
-    @Published var moonOffsetDeg: (az: Double, alt: Double) = (0.4, 0.25)
-    @Published private(set) var focusTurns: Double = 0
+    var moonOffsetDeg: (az: Double, alt: Double) = (0.4, 0.25)
+    private(set) var focusTurns: Double = 0
     /// The truth, for the wide sky view: the camera's pointing from the
     /// Moon's centre (arcseconds), its path, its frame's corners, and where
     /// the search area sits.
-    @Published private(set) var pointing: CGPoint = .zero
-    @Published private(set) var trail: [CGPoint] = []
-    @Published private(set) var footprint: [CGPoint] = []
-    @Published private(set) var searchCentre: CGPoint = .zero
+    private(set) var pointing: CGPoint = .zero
+    private(set) var trail: [CGPoint] = []
+    private(set) var footprint: [CGPoint] = []
+    private(set) var searchCentre: CGPoint = .zero
     /// The search's pattern as it lies on the sky (arcseconds from its
     /// start): set when a search starts, so the sky view shows where it
     /// really runs.
-    @Published private(set) var searchBox: CGRect?
+    private(set) var searchBox: CGRect?
 
     /// A search started with the camera here (the truth, from the Moon's
     /// centre); its stops span `box` from there.
@@ -134,27 +136,27 @@ final class SimulatorModel: ObservableObject {
         searchBox = box
         trail = []
     }
-    @Published private(set) var reachArcsec: Double = 7200
-    @Published private(set) var moonRadiusArcsec: Double = 930
-    @Published private(set) var brightLimbDeg: Double?
+    private(set) var reachArcsec: Double = 7200
+    private(set) var moonRadiusArcsec: Double = 930
+    private(set) var brightLimbDeg: Double?
     /// The scene's phase angle now, for drawing its terminator.
-    @Published private(set) var phaseAngleNowDeg: Double?
+    private(set) var phaseAngleNowDeg: Double?
 
     /// The mount's axes and the true Moon's, in the same moment (degrees),
     /// written by the sky provider each frame: the search map draws both
     /// from one reading, so the Moon doesn't jitter against the frame.
     let truth = SimTruth()
-    @Published private(set) var mountAxesDeg: [Double]?
-    @Published private(set) var moonAxesDeg: [Double]?
+    private(set) var mountAxesDeg: [Double]?
+    private(set) var moonAxesDeg: [Double]?
 
     /// Rehearsal speed: the simulated mount's gotos and the settling waits
     /// (simulated mount only; the real mount moves at its own speed).
-    @Published var speed: Double = 1 { didSet { onSpeedChanged?(speed) } }
+    var speed: Double = 1 { didSet { onSpeedChanged?(speed) } }
     var onSpeedChanged: ((Double) -> Void)?
     /// Fault injection (rehearsing recovery): mount faults go to the app,
     /// which owns the mount; camera faults are applied here.
     var onMountFault: ((MountSession.SimFault) -> Void)?
-    @Published var dropFrames: Double = 0 { didSet { applyConditions() } }
+    var dropFrames: Double = 0 { didSet { applyConditions() } }
     private var cameraStalledUntil: Date?
     /// The camera stops delivering frames for `seconds`.
     func stallCamera(_ seconds: Double) {
@@ -165,7 +167,7 @@ final class SimulatorModel: ObservableObject {
     /// Called when the Moon's starting point changes, to re-aim the sky.
     var onSkyChanged: (() -> Void)?
 
-    private weak var camera: SimCamera?
+    @ObservationIgnored private weak var camera: SimCamera?
     private var site = Site(latitudeDeg: 0, longitudeDeg: 0)
     private var clock: @Sendable () -> Date = { Date() }
     private var timer: Timer?

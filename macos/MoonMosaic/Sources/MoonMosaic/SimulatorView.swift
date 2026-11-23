@@ -5,8 +5,8 @@ import SwiftUI
 /// simulator stands in for, and a wide view of the sky with the true Moon and
 /// the camera's footprint and path. The app's buttons are tested against it.
 struct SimulatorView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var sim: SimulatorModel
+    var model: AppModel
+    @Bindable var sim: SimulatorModel
 
     var body: some View {
         HStack(spacing: 0) {
@@ -221,7 +221,7 @@ struct SimulatorView: View {
 /// The wide sky view: the search area, the Moon (lit side marked), and the
 /// camera's frame and path, all in arcseconds from the Moon's centre.
 struct SkyMap: View {
-    @ObservedObject var sim: SimulatorModel
+    var sim: SimulatorModel
     /// A steady view of the search area alone (the main window's finding
     /// view), rather than zooming to fit the frame and its path as they move.
     var steady = false

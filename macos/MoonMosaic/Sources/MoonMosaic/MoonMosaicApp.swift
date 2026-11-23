@@ -3,7 +3,7 @@ import SwiftUI
 
 @main
 struct MoonMosaicApp: App {
-    @StateObject private var model = AppModel()
+    @State private var model = AppModel()
 
     init() {
         // A normal app with a Dock icon, even when started with `swift run`.

@@ -6,8 +6,8 @@ import SwiftUI
 /// camera's frame now. When simulating, the true Moon is drawn too, so the
 /// search can be watched finding it.
 struct SearchMap: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var sim: SimulatorModel
+    var model: AppModel
+    var sim: SimulatorModel
     let progress: SearchProgress
     /// Where Here puts the Moon (drawn back from the camera's frame by the aim).
     var estimate: SkyEstimate? = nil
