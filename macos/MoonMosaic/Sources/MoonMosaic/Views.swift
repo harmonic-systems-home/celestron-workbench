@@ -51,7 +51,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 // A fixed height, so the buttons below don't jump as
                 // lines (a move's progress, a step's detail) come and go.
-                Scope { statusPanel }.frame(width: Self.leftWidth, height: 150, alignment: .top).clipped()
+                Scope { statusPanel }.frame(width: Self.leftWidth, height: 172, alignment: .top).clipped()
                 ScrollView(.vertical) {
                     Scope { controls }.frame(width: Self.leftWidth)
                 }
@@ -236,21 +236,27 @@ struct ContentView: View {
                         .font(.system(size: 11, design: .rounded)).foregroundStyle(palette.dim)
                     }
                 }
-                if let alt = model.altitude {
-                    Text(String(format: "Tube altitude %.2f°", alt)).foregroundStyle(palette.dim)
-                }
-                if let b = model.battery, let summary = model.batterySummary {
-                    Text("Mount battery \(summary)")
-                        .foregroundStyle(b.level <= 1 && b.state != 2 ? palette.bright : palette.dim)
-                }
+                // Altitude and battery on one line, to leave room below.
+                let lowBattery = model.battery.map { $0.level <= 1 && $0.state != 2 } ?? false
+                (Text(model.altitude.map { String(format: "Tube %.2f°", $0) } ?? "")
+                    .foregroundStyle(palette.dim)
+                    + Text(model.altitude != nil && model.batterySummary != nil ? "  ·  " : "")
+                    .foregroundStyle(palette.dim)
+                    + Text(model.batterySummary.map { "Battery \($0)" } ?? "")
+                    .foregroundStyle(lowBattery ? palette.bright : palette.dim))
+                    .lineLimit(1)
                 Text(model.busy.map { "\($0)…" } ?? "Ready").foregroundStyle(
                     model.busy == nil ? palette.dim : palette.bright)
+                // The capture's progress: a bar, then tiles and time left.
+                if let finish = model.finishAt {
+                    ProgressView(value: Double(model.captureDone), total: Double(max(model.captureTotal, 1)))
+                        .tint(model.isNight ? palette.bright : .green)
+                    Text(progress(finish: finish)).font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(palette.text).lineLimit(1)
+                }
                 if let d = model.stepDetail {
                     Text(d).font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(palette.bright).lineLimit(2)
-                }
-                if let finish = model.finishAt {
-                    Text(progress(finish: finish)).foregroundStyle(palette.text)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -437,7 +443,7 @@ struct ContentView: View {
         let minutes = max(1, Int((finish.timeIntervalSinceNow / 60).rounded(.up)))
         let at = finish.formatted(date: .omitted, time: .shortened)
         return
-            "\(model.captureDone) of \(model.captureTotal) tiles\nAbout \(minutes) min left, done ≈ \(at)"
+            "\(model.captureDone) of \(model.captureTotal) tiles · about \(minutes) min left, done ≈ \(at)"
     }
 
     /// Pan the view without the hand controller, laid out as a compass: a

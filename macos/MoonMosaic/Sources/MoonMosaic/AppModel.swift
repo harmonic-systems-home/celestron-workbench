@@ -175,6 +175,9 @@ final class AppModel {
         if mountState == "Moving" || mountState == "Stopping" { return ("arrow.up.and.down.and.arrow.left.and.right", "Moving", 2) }
         if let r = mountTrackingRates {
             let rate = hypot(r[0], r[1]) * 3600
+            // The Moon tracks at about 15″/s; far faster is a rate move (a
+            // survey or limb probe), not tracking.
+            if rate > 60 { return ("arrow.up.and.down.and.arrow.left.and.right", String(format: "Moving (%.0f″/s)", rate), 2) }
             return ("scope", following ? String(format: "Tracking, following (%.0f″/s)", rate) : String(format: "Tracking (%.0f″/s)", rate), 0)
         }
         if busy == "Orienting the camera" { return ("wind", "Drifting: tracking paused to measure", 1) }
