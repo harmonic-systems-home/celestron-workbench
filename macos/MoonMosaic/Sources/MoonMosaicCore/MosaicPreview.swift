@@ -83,12 +83,21 @@ public struct MosaicPreview: Sendable {
         }
         let litScores = plan.tiles.filter(\.lit).compactMap { sharpness[$0.id] }.sorted()
         let median = litScores.isEmpty ? 0 : litScores[litScores.count / 2]
+        // A tile that is nearly all sky (the glow beyond the limb) has no
+        // detail to be soft in: its score is only noise (2026-11-23: every
+        // glow tile at full Moon was flagged).
+        func moonFraction(_ id: Int) -> Double {
+            guard let px = images[id], !px.isEmpty else { return 0 }
+            return Double(px.lazy.filter { $0 > 0.1 }.count) / Double(px.count)
+        }
         var soft: [Int] = []
         for (id, s) in sharpness {
             if let r = ratios[id], !r.isEmpty {
                 let m = r.sorted()[r.count / 2]
                 if m < softFraction { soft.append(id) }
-            } else if plan.tiles.first(where: { $0.id == id })?.lit ?? true, s < softFraction * median {
+            } else if plan.tiles.first(where: { $0.id == id })?.lit ?? true, moonFraction(id) >= 0.1,
+                s < softFraction * median
+            {
                 soft.append(id)
             }
         }

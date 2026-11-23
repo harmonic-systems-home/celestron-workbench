@@ -1251,9 +1251,14 @@ public final class MosaicSession: @unchecked Sendable {
             // Earthshine never shows in daylight (the dark side is the
             // sky's own brightness, which can pass for it).
             let daylight = sunHorizontal(at: clock()).altDeg > SunGuard.upAltitudeDeg
+            // Nor past half lit: the sunlit part's glare drowns it, and what
+            // the survey takes for it is the glow (2026-11-23: at 99% lit
+            // six tiles of sky beyond the dark limb waited for an
+            // Earthshine pass).
+            let gibbous = phase.illuminatedFraction > 0.6
             let drop: Bool
             switch settings.darkTiles {
-            case .auto: drop = !fit.earthshine || daylight
+            case .auto: drop = !fit.earthshine || daylight || gibbous
             case .include: drop = false
             case .omit: drop = true
             }
@@ -1270,7 +1275,7 @@ public final class MosaicSession: @unchecked Sendable {
         onEvent(
             .message(
                 lit == plan.tiles.count
-                    ? "Plan: \(plan.tiles.count) tiles\(dropped > 0 ? " (\(dropped) on the dark side left out: no earthshine seen)" : "")."
+                    ? "Plan: \(plan.tiles.count) tiles\(dropped > 0 ? " (\(dropped) on the dark side left out: no earthshine to capture)" : "")."
                     : settings.darkTiles == .include
                         ? "Plan: \(plan.tiles.count) tiles, \(lit) sunlit and \(plan.tiles.count - lit) on the dark side; Start shoots them all."
                         : "Plan: \(plan.tiles.count) tiles, \(lit) sunlit; Start shoots those, and Earthshine the \(plan.tiles.count - lit) on the dark side."))

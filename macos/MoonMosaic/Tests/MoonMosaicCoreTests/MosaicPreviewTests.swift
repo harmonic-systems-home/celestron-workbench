@@ -46,6 +46,31 @@ import Testing
     #expect(MosaicPreview.make(plan: plan, stacks: stacks, states: states).soft == [middle.id])
 }
 
+/// Tiles of plain sky beyond the limb (the glow's tiles) have no detail to
+/// judge, so they aren't flagged soft.
+@Test func skyTilesArentSoft() throws {
+    let camera = FakeCamera(width: 640, height: 360, scale: 3, rotationDeg: 0)
+    let k = 1 / 3.0
+    let cal = CameraCalibration(a: -k, b: 0, c: 0, d: k)
+    let plan = MosaicPlanner.plan(
+        moonDiameterDeg: 0.52, calibration: cal, frameWidth: 640, frameHeight: 360, margin: 0.5)
+    var stacks: [Int: QuickStack] = [:]
+    var states: [Int: TileState] = [:]
+    var skyOnly = 0
+    for tile in plan.tiles {
+        camera.pointing = (tile.pointing.x, tile.pointing.y)
+        var stack = QuickStack(keep: 2)
+        let frame = try #require(try camera.frame(timeoutMs: 0))
+        if !frame.pixels.contains(where: { $0 > 40 }) { skyOnly += 1 }
+        stack.offer(frame)
+        stacks[tile.id] = stack
+        states[tile.id] = .done(file: "", frames: 1, sharpness: stack.bestSharpness)
+    }
+    #expect(skyOnly > 0, "the plan should reach plain sky")
+    let preview = MosaicPreview.make(plan: plan, stacks: stacks, states: states)
+    #expect(preview.soft.isEmpty, "soft \(preview.soft)")
+}
+
 private func boxBlur(_ f: Frame, radius r: Int) -> Frame {
     var out = [UInt8](repeating: 0, count: f.pixels.count)
     for y in 0..<f.height {

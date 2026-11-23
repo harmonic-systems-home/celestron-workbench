@@ -713,7 +713,9 @@ enum LogStyle {
     enum Kind { case plain, good, warn, bad }
 
     static func kind(_ line: String) -> Kind {
-        let bad = ["failed", "ALARM", "stopped in", "Too little", "Not enough", "Error", "error:"]
+        // The preview's verdict: tiles to redo are a warning, not a failure.
+        if line.contains("Preview: ") { return line.contains("look good") ? .good : .warn }
+        let bad = [" failed", "Failed", "ALARM", "stopped in", "Too little", "Not enough", "Error", "error:"]
         let warn = ["getting low", "doesn't check out", "only an edge", "couldn't", "can't", "No catalogue", "Warning"]
         let good = [" done in", "Camera oriented", "Found the Moon", "Centre found", "Connected (", "Here: Moon at", "Captured", "Saved"]
         if bad.contains(where: line.contains) { return .bad }
