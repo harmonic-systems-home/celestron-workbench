@@ -353,6 +353,20 @@ public final class MosaicSession: @unchecked Sendable {
 
     /// The mount's axis angles that put `sky` (relative to the Moon's
     /// centre) in the middle of the frame at `time`.
+    /// The plan's order for the Moon's motion now: rows that run, and follow
+    /// each other, the way the axes track (2026-11-23: with the camera
+    /// turned 180°, rows ran against both, so every tile's move went past
+    /// and back).
+    func trackingOrder(_ calibration: CameraCalibration) -> MosaicPlanner.Order {
+        let t = clock()
+        let a = Ephemeris.moon(at: t, from: settings.site).horizontal
+        let b = Ephemeris.moon(at: t.addingTimeInterval(60), from: settings.site).horizontal
+        return MosaicPlanner.trackingOrder(
+            calibration: calibration, frameWidth: camera.info.width, frameHeight: camera.info.height,
+            overlap: settings.overlap, altitudeDeg: a.altDeg,
+            azRate: wrap180(b.azDeg - a.azDeg), altRate: b.altDeg - a.altDeg)
+    }
+
     public func target(_ sky: SkyOffset, at time: Date) throws -> (az: Double, alt: Double) {
         guard let here else {
             throw MosaicError(description: "Centre the Moon and press Here first.")
@@ -1236,7 +1250,8 @@ public final class MosaicSession: @unchecked Sendable {
             moonDiameterDeg: here.moon.diameterDeg, calibration: calibration,
             frameWidth: camera.info.width, frameHeight: camera.info.height,
             overlap: settings.overlap,
-            margin: max(settings.planMargin, settings.glowArcsec / radiusArcsec + 0.05))
+            margin: max(settings.planMargin, settings.glowArcsec / radiusArcsec + 0.05),
+            order: trackingOrder(calibration))
         var dropped = 0
         if let fit = centreFit {
             // Lit or dark from the ephemeris (where the Sun lights the disk),

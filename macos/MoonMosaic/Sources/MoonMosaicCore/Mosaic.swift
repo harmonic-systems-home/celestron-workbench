@@ -107,10 +107,13 @@ public enum MosaicPlanner {
     /// tiles that miss the disk dropped. Every row runs the same way
     /// (amendment 7), so each move along a row takes up the gears' slack the
     /// same way and the tiles land consistently; `serpentine` alternates
-    /// instead (shorter moves between rows).
+    /// instead (shorter moves between rows). `order` sets which way the rows
+    /// run and which row comes first (see `trackingOrder`); by default left
+    /// to right in the frame, top row first.
     public static func plan(
         moonDiameterDeg: Double, calibration: CameraCalibration, frameWidth: Int, frameHeight: Int,
-        overlap: Double = 0.25, margin: Double = 0.03, serpentine: Bool = false
+        overlap: Double = 0.25, margin: Double = 0.03, serpentine: Bool = false,
+        order: Order = Order()
     ) -> MosaicPlan {
         let (w, h) = (Double(frameWidth), Double(frameHeight))
         let radius = moonDiameterDeg / 2 * 3600 / calibration.arcsecPerPixel
@@ -123,9 +126,11 @@ public enum MosaicPlanner {
         let nx = Int(((reach - sx / 2) / sx).rounded(.up))
         let ny = Int(((reach - sy / 2) / sy).rounded(.up))
         var tiles: [Tile] = []
-        for (r, j) in (-ny...ny).enumerated() {
-            let columns = Array(-nx...nx)
-            for i in (!serpentine || r.isMultiple(of: 2)) ? columns : columns.reversed() {
+        let rows = order.reverseRows ? Array((-ny...ny).reversed()) : Array(-ny...ny)
+        for (k, j) in rows.enumerated() {
+            let r = j + ny
+            let columns = order.reverseColumns ? Array((-nx...nx).reversed()) : Array(-nx...nx)
+            for i in (!serpentine || k.isMultiple(of: 2)) ? columns : columns.reversed() {
                 let center = PixelOffset(x: Double(i) * sx, y: Double(j) * sy)
                 // The share's nearest point to the Moon's centre.
                 let nearX = max(abs(center.x) - sx / 2, 0)
@@ -224,6 +229,41 @@ public enum MosaicPlanner {
 
     /// The mount's move, in its own axes (degrees), that turns a sky offset
     /// at the Moon's altitude.
+    /// Which way a plan's rows run, and which row comes first.
+    public struct Order: Sendable, Equatable {
+        public var reverseColumns = false
+        public var reverseRows = false
+        public init(reverseColumns: Bool = false, reverseRows: Bool = false) {
+            self.reverseColumns = reverseColumns
+            self.reverseRows = reverseRows
+        }
+    }
+
+    /// The order that moves with the tracking: each step along a row, and
+    /// each step to the next row, turns the axes the way they track (the
+    /// Moon's motion, `azRate` and `altRate` in any units), so a move needs
+    /// no going past and back to end the tracking way (`Follow.tackDeg`).
+    /// Only the jump back to a row's start does, and it then arrives the way
+    /// the row runs. An axis a step barely turns counts for little; azimuth,
+    /// with the larger backlash (245″ against 70–120″), counts for more.
+    public static func trackingOrder(
+        calibration: CameraCalibration, frameWidth: Int, frameHeight: Int, overlap: Double = 0.25,
+        altitudeDeg: Double, azRate: Double, altRate: Double
+    ) -> Order {
+        // Pointing moves by −M⁻¹ of a step in the frame.
+        func cost(_ step: PixelOffset) -> Double {
+            let sky = calibration.sky(for: PixelOffset(x: -step.x, y: -step.y))
+            let a = axes(for: sky, altitudeDeg: altitudeDeg)
+            return (a.azDeg * azRate < 0 ? abs(a.azDeg) * 245 : 0)
+                + (a.altDeg * altRate < 0 ? abs(a.altDeg) * 100 : 0)
+        }
+        let sx = Double(frameWidth) * (1 - overlap)
+        let sy = Double(frameHeight) * (1 - overlap)
+        return Order(
+            reverseColumns: cost(PixelOffset(x: -sx, y: 0)) < cost(PixelOffset(x: sx, y: 0)),
+            reverseRows: cost(PixelOffset(x: 0, y: -sy)) < cost(PixelOffset(x: 0, y: sy)))
+    }
+
     public static func axes(for sky: SkyOffset, altitudeDeg: Double) -> (
         azDeg: Double, altDeg: Double
     ) {

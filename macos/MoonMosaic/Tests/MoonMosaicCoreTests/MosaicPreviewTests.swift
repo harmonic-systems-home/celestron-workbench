@@ -87,3 +87,43 @@ private func boxBlur(_ f: Frame, radius r: Int) -> Frame {
     }
     return Frame(width: f.width, height: f.height, pixels: out, time: f.time)
 }
+
+/// The plan's rows run, and follow each other, the way the axes track: of
+/// the four orders, the one chosen turns the axes least against the
+/// tracking in its steps along a row and from row to row (azimuth weighted
+/// for its larger backlash).
+@Test(arguments: [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0)], [0.0, 90.0, 180.0, 233.0])
+func thePlanMovesWithTheTracking(rates: (Double, Double), turnDeg: Double) {
+    let k = 1 / 0.3
+    let c = cos(turnDeg * .pi / 180), s = sin(turnDeg * .pi / 180)
+    let cal = CameraCalibration(a: -k * c, b: -k * s, c: -k * s, d: k * c)
+    let (az, alt) = rates
+    func against(_ a: Tile, _ b: Tile) -> Double {
+        let d = MosaicPlanner.axes(
+            for: SkyOffset(x: b.pointing.x - a.pointing.x, y: b.pointing.y - a.pointing.y), altitudeDeg: 40)
+        return (d.azDeg * az < 0 ? abs(d.azDeg) * 245 : 0) + (d.altDeg * alt < 0 ? abs(d.altDeg) * 100 : 0)
+    }
+    // Steps along a row, and from each row's first tile to the next's.
+    func cost(_ order: MosaicPlanner.Order, rowStarts: Bool = true) -> Double {
+        let plan = MosaicPlanner.plan(
+            moonDiameterDeg: 0.52, calibration: cal, frameWidth: 1920, frameHeight: 1080, order: order)
+        var total = 0.0
+        var starts: [Tile] = []
+        for (i, t) in plan.tiles.enumerated() {
+            if i == 0 || plan.tiles[i - 1].row != t.row { starts.append(t) }
+            else { total += against(plan.tiles[i - 1], t) }
+        }
+        if rowStarts {
+            for (a, b) in zip(starts, starts.dropFirst()) { total += against(a, b) }
+        }
+        return total
+    }
+    let chosen = MosaicPlanner.trackingOrder(
+        calibration: cal, frameWidth: 1920, frameHeight: 1080, altitudeDeg: 40, azRate: az, altRate: alt)
+    let all = [false, true].flatMap { c in [false, true].map { MosaicPlanner.Order(reverseColumns: c, reverseRows: $0) } }
+    let best = all.map { cost($0) }.min()!
+    #expect(cost(chosen) <= best + 1e-9, "chosen \(cost(chosen)), best \(best)")
+    // Square to the axes (0° or 180°), no step along a row goes against them
+    // (a row's start can: rows are as wide as the disk there).
+    if turnDeg == 0 || turnDeg == 180 { #expect(cost(chosen, rowStarts: false) < 1e-9) }
+}
