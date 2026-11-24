@@ -104,6 +104,17 @@ func aMosaicRunsOnTheSimulatedMount() async throws {
     }
     #expect(records.map { $0["type"] as? String } == ["plan"] + middle.map { _ in "tile" })
     #expect((records[0]["tiles"] as? [Any])?.count == plan.tiles.count)
+
+    // Go to Top and Bottom: the limb (the Moon's radius out) where the
+    // camera's view is up or down. A tile at mosaic place C (y down) points
+    // at sky(for: −C), so the top of the view is image(for: offset) = (0, +r).
+    let r = try #require(session.here).moon.diameterDeg * 1800
+    for (feature, sign) in [(MosaicSession.Feature.top, 1.0), (.bottom, -1.0)] {
+        let o = try session.featureOffset(feature)
+        #expect(abs(hypot(o.x, o.y) - r) < 1, "\(feature): \(o)")
+        let p = cal.image(for: o)
+        #expect(abs(p.x) < 1e-6 * abs(p.y) + 1e-3 && p.y * sign > 0, "\(feature): image \(p)")
+    }
 }
 
 /// Each done tile's measured centre from the session log, by id.

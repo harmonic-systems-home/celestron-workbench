@@ -16,6 +16,10 @@ extension MosaicSession {
         /// The Moon's centre: nothing special to see, but where the plan
         /// and Orient Moon start from.
         case centre
+        /// The limb at the top or the bottom of the camera's view, across the
+        /// middle of the frame: with Limb and Terminator, a check on all
+        /// four sides that the model matches the camera before a capture.
+        case top, bottom
     }
 
     /// The sky offset from the Moon's centre that puts `feature` mid-frame.
@@ -29,6 +33,12 @@ extension MosaicSession {
         switch feature {
         case .centre:
             return SkyOffset(x: 0, y: 0)
+        case .top, .bottom:
+            // A tile at mosaic place C (y down) points at sky(for: −C): the
+            // top of the view is sky(for: (0, +1)).
+            let d = calibration.sky(for: PixelOffset(x: 0, y: feature == .top ? 1 : -1))
+            let n = max(hypot(d.x, d.y), 1e-12)
+            return SkyOffset(x: d.x / n * r, y: d.y / n * r)
         case .crater:
             guard let c = Craters.best(at: clock(), from: settings.site) else {
                 throw MosaicError(description: "No catalogue crater is sunlit away from the limb now; use Go to Terminator.")
@@ -62,6 +72,8 @@ extension MosaicSession {
         case .centre: name = "the centre"
         case .limb: name = "the bright limb"
         case .terminator: name = "the terminator"
+        case .top: name = "the top limb (it should cross the middle of the frame)"
+        case .bottom: name = "the bottom limb (it should cross the middle of the frame)"
         case .crater:
             let c = Craters.best(at: clock(), from: settings.site)
             name = c.map { String(format: "%@ (Sun %.0f° up over it)", $0.crater.name, $0.sunAltitudeDeg) } ?? "the crater"

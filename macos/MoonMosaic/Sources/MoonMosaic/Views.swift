@@ -338,6 +338,10 @@ struct ContentView: View {
                     button("Centre", enabled: aimed) { model.goTo(.centre) }
                     button("Limb", enabled: aimed) { model.goTo(.limb) }
                     button("Terminator", enabled: aimed) { model.goTo(.terminator) }
+                    button("Top", enabled: aimed) { model.goTo(.top) }
+                        .help("The limb at the top of the view, across the middle of the frame")
+                    button("Bottom", enabled: aimed) { model.goTo(.bottom) }
+                        .help("The limb at the bottom of the view, across the middle of the frame")
                     // Only when a catalogue crater has the Sun low over it
                     // (none near full Moon).
                     if let crater = model.bestCrater {

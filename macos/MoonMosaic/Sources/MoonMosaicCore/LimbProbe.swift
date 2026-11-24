@@ -259,8 +259,12 @@ extension MosaicSession {
                     let b = try target(SkyOffset(x: start.x + e.x * length, y: start.y + e.y * length), at: clock())
                     return [b.az, b.alt]
                 }(), what: "the limb probe")
-            try mount.track(azDegS: rate.az + rAz, altDegS: rate.alt + rAlt)
-            let wall0 = Date()
+            try mount.track(azDegS: rate.az + rAz, altDegS: rate.alt + rAlt, leg: true)
+            // Timed from when the sweep went out, not from the request: a
+            // position read under way goes first, now and then a second
+            // (2026-11-23), which at 540″/s put the crossing hundreds of
+            // arcseconds out and the limb out of view on the way back.
+            let wall0 = await sentTime(of: Date())
             var lastLit: (Date, Double)?
             var firstDark: (Date, Double)?
             var darkRun = 0
@@ -394,14 +398,5 @@ extension MosaicSession {
                     format: "Limb check: the centre had moved %.0f″ (%.0f″, %.0f″) in %.0f s%@.",
                     hypot(c.x, c.y), c.x, c.y, dt, rateNote)))
         return c
-    }
-
-    /// A limb check during a capture: a failure is reported, not thrown.
-    func limbCheckQuietly() async {
-        do {
-            try await limbCheck()
-        } catch {
-            onEvent(.message("Limb check failed (\(error)); carrying on."))
-        }
     }
 }

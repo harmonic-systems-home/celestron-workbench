@@ -48,6 +48,9 @@ public final class MountSession: @unchecked Sendable {
         public let battery: Battery?
         /// The tracking rates (deg/s, azimuth and altitude axes), while tracking.
         public let tracking: [Double]?
+        /// How long ago the last track request went out to the mount; nil
+        /// until it has (a position read under way finishes first).
+        public let trackSentAgeMs: Int?
     }
 
     /// The battery's reply: its voltage, and its first two bytes as sent.
@@ -135,8 +138,11 @@ public final class MountSession: @unchecked Sendable {
 
     /// Runs both axes steadily at these rates (deg/s, each axis's own sense)
     /// until stopped, or until a move arms the mount (ADR 0022 amendment 5).
-    public func track(azDegS: Double, altDegS: Double) throws {
-        try command(["op": "track", "az_deg_s": azDegS, "alt_deg_s": altDegS])
+    /// `leg`: a timed move, ended by the next track request; no positions
+    /// are read meanwhile, so nothing holds up that request. Time the leg
+    /// from `Status.trackSentAgeMs`.
+    public func track(azDegS: Double, altDegS: Double, leg: Bool = false) throws {
+        try command(["op": "track", "az_deg_s": azDegS, "alt_deg_s": altDegS, "leg": leg])
     }
 
     public func stopTracking() throws { try command(["op": "stop_tracking"]) }

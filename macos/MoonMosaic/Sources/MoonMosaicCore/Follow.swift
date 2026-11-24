@@ -374,13 +374,39 @@ extension MosaicSession {
             var seconds = max(0.3, legSky / speed)
             seconds = max(seconds, abs(d[0]) / 1.9, abs(d[1]) / 1.9)
             leg = (p, pWall, d, seconds, r)
-            try mount.track(azDegS: r.az + d[0] / seconds, altDegS: r.alt + d[1] / seconds)
-            try await Task.sleep(for: .seconds(max(0.1, seconds - legLatency)))
+            try mount.track(azDegS: r.az + d[0] / seconds, altDegS: r.alt + d[1] / seconds, leg: true)
+            // Timed from when it went out: a position read under way finishes
+            // first, and the hand controller now and then takes a second over
+            // one (2026-11-23: one read in 14; timed from the request, a 0.1°
+            // leg ran on to 0.45° and the tile was shot 10′ off).
+            let sent = await sentTime(of: Date())
+            try await Task.sleep(for: .seconds(max(0.1, seconds - legLatency - Date().timeIntervalSince(sent))))
             try mount.track(azDegS: r.az, altDegS: r.alt)
             lastMoveEnd = Date()
         }
         try await waitUntilSettled()
         lastMoveEnd = Date()
+        // Still off after every attempt: said, not passed over in silence.
+        if let p = try? await freshPosition(), let a = try? aim(clock()) {
+            let cosAlt = cos(Self.moonAxes(at: clock(), settings.site).alt * .pi / 180)
+            let off = hypot(wrap180(a.az - p[0]) * cosAlt, wrap180(a.alt - p[1]))
+            if off > max(3 * toleranceDeg, 60.0 / 3600) {
+                onEvent(.message(String(format: "The move ended %.0f″ from its aim after 6 tries.", off * 3600)))
+            }
+        }
+    }
+
+    /// When the track request made at `asked` went out to the mount (a
+    /// position read under way goes first); `asked` if that isn't known
+    /// within 1.5 s.
+    func sentTime(of asked: Date) async -> Date {
+        while Date().timeIntervalSince(asked) < 1.5 {
+            if let age = (try? mount.status())?.trackSentAgeMs {
+                return max(asked, Date().addingTimeInterval(-Double(age) / 1000))
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return asked
     }
 
     /// A move back to `back` against the Moon, tracking all the way.

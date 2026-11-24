@@ -164,6 +164,9 @@ pub struct Status {
     pub battery: Option<BatteryStatus>,
     /// The tracking rates (deg/s, azimuth and altitude axes), while tracking.
     pub tracking: Option<[f64; 2]>,
+    /// How long ago the last track request's first command went out; None
+    /// until it has.
+    pub track_sent_age_ms: Option<i64>,
 }
 
 /// See [`cwb_mount_celestron::Battery`]: `level` and `state` are the reply's
@@ -205,6 +208,9 @@ struct Inner {
     /// and not fed positions meanwhile, so the steady motion isn't a fault.
     tracking: Option<([f64; 2], Nanos)>,
     next_track_id: u64,
+    /// The last track request's first command, and when it went out.
+    track_first_id: u64,
+    track_sent: Option<Nanos>,
 }
 
 pub struct Session {
@@ -292,6 +298,8 @@ impl Session {
             traced_battery: None,
             tracking: None,
             next_track_id: 0,
+            track_first_id: 0,
+            track_sent: None,
         };
         let actions = inner.controller.connect(now).map_err(|r| r.0)?;
         inner.carry_out(actions, now);
@@ -360,6 +368,7 @@ impl Session {
                 age_ms: (now - b.t_ns) / MS,
             }),
             tracking: s.tracking.map(|t| t.0),
+            track_sent_age_ms: s.track_sent.map(|t| (now - t) / MS),
         }
     }
 }
@@ -395,9 +404,18 @@ pub enum Request {
     },
     /// Run both axes steadily at these rates (deg/s, each axis's own sense;
     /// the Moon's apparent motion) until stopped. Replaces any earlier rates.
+    ///
+    /// `leg`: the rates are a timed move, which the next track request
+    /// ends. No positions are read until then: the hand controller now and
+    /// then takes a second to answer a position read (2026-11-23: one in 14),
+    /// and the request ending the leg would wait behind it, the leg running
+    /// on (a 0.1° leg went 0.45°). The leg's start time, as sent, is in the
+    /// status (`track_sent_age_ms`), to time it from.
     Track {
         az_deg_s: f64,
         alt_deg_s: f64,
+        #[serde(default)]
+        leg: bool,
     },
     /// End tracking: tracking off (`T 00`) and fixed rate 0 on both axes.
     StopTracking,
@@ -447,8 +465,9 @@ impl Inner {
             Request::Track {
                 az_deg_s,
                 alt_deg_s,
+                leg,
             } => {
-                return self.track([az_deg_s, alt_deg_s], now);
+                return self.track([az_deg_s, alt_deg_s], leg, now);
             }
             Request::StopTracking => {
                 self.end_tracking(now);
@@ -561,7 +580,12 @@ impl Inner {
         self.last_step = now;
         for report in self.adapter.poll(now) {
             let actions = match report {
-                MountReport::Sent { id, sent_ns } => self.controller.sent(id, sent_ns, now),
+                MountReport::Sent { id, sent_ns } => {
+                    if id == self.track_first_id {
+                        self.track_sent = Some(sent_ns);
+                    }
+                    self.controller.sent(id, sent_ns, now)
+                }
                 MountReport::Acknowledged(id) => self.controller.acknowledged(id, now),
                 // While tracking the controller is disarmed and doesn't see
                 // the steady motion.
@@ -681,7 +705,7 @@ impl Inner {
 
     /// Starts or updates tracking. Not while a command runs or a fault is
     /// latched; an armed controller is disarmed (the next step re-arms).
-    fn track(&mut self, rates: [f64; 2], now: Nanos) -> Result<Value, String> {
+    fn track(&mut self, rates: [f64; 2], leg: bool, now: Nanos) -> Result<Value, String> {
         match self.controller.state() {
             MountState::Moving | MountState::Stopping => {
                 return Err("a move is running: track after it".into());
@@ -698,6 +722,15 @@ impl Inner {
                 "tracking rates {rates:?} deg/s are out of range (2 max)"
             ));
         }
+        // A leg's reads stop before its commands go (a read queued after
+        // them would hold up the request ending it); they resume only after
+        // the commands ending it are queued (a read taken first would hold
+        // those up).
+        if leg {
+            self.adapter.set_read_while_moving(false);
+        }
+        self.track_sent = None;
+        self.track_first_id = u64::MAX / 2 + self.next_track_id + 1;
         for axis in Axis::BOTH {
             let r = rates[axis.index()];
             self.next_track_id += 1;
@@ -720,7 +753,9 @@ impl Inner {
         if let Some(t) = &self.trace {
             t.write("tracking", json!({ "rates_deg_s": rates }));
         }
-        self.adapter.set_read_while_moving(true);
+        if !leg {
+            self.adapter.set_read_while_moving(true);
+        }
         let since = self.tracking.map_or(now, |t| t.1);
         self.tracking = Some((rates, since));
         self.steady = None;

@@ -304,3 +304,50 @@ fn tracking_runs_both_axes_steadily_and_a_move_takes_over() {
     assert!(status_json(id)["last_fault"].is_null());
     close(id);
 }
+
+#[test]
+fn a_timed_leg_reads_no_positions_and_reports_when_it_went_out() {
+    let id = open();
+    wait(id, 2_000, |s| s["positions_deg"].is_array());
+    assert_eq!(
+        command_json(id, r#"{"op": "reference", "altitude_deg": 30.0}"#)["ok"],
+        true
+    );
+    let t = command_json(
+        id,
+        r#"{"op": "track", "az_deg_s": 0.004, "alt_deg_s": 0.0}"#,
+    );
+    assert_eq!(t["ok"], true, "{t}");
+    let s = wait(id, 1_000, |s| s["track_sent_age_ms"].is_i64());
+    assert!(s["track_sent_age_ms"].is_i64(), "the send is reported: {s}");
+    // Reads run while tracking.
+    let s = wait(id, 1_000, |s| {
+        s["positions_age_ms"].as_i64().is_some_and(|a| a < 300)
+    });
+    assert!(s["positions_age_ms"].as_i64().unwrap() < 300, "{s}");
+
+    let t = command_json(
+        id,
+        r#"{"op": "track", "az_deg_s": 0.3, "alt_deg_s": 0.0, "leg": true}"#,
+    );
+    assert_eq!(t["ok"], true, "{t}");
+    let s = wait(id, 1_000, |s| s["track_sent_age_ms"].is_i64());
+    assert!(s["track_sent_age_ms"].as_i64().unwrap() < 500, "{s}");
+    // No reads during the leg: the last read only ages.
+    sleep(Duration::from_millis(800));
+    let age = status_json(id)["positions_age_ms"].as_i64().unwrap();
+    assert!(age >= 700, "a read during the leg (age {age} ms)");
+
+    // The request ending the leg brings the reads back.
+    let t = command_json(
+        id,
+        r#"{"op": "track", "az_deg_s": 0.004, "alt_deg_s": 0.0}"#,
+    );
+    assert_eq!(t["ok"], true, "{t}");
+    let s = wait(id, 1_000, |s| {
+        s["positions_age_ms"].as_i64().is_some_and(|a| a < 300)
+    });
+    assert!(s["positions_age_ms"].as_i64().unwrap() < 300, "{s}");
+    assert!(s["last_fault"].is_null(), "{s}");
+    close(id);
+}

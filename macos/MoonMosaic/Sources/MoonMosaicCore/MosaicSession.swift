@@ -1303,9 +1303,10 @@ public final class MosaicSession: @unchecked Sendable {
         tiles: [Int]? = nil, into folder: URL, shouldContinue: @Sendable () -> Bool = { true }
     ) async throws {
         guard let plan else { throw MosaicError(description: "Plan first.") }
-        // The centre checked against the limb first if it's a while old
-        // (the model drifts: 2026-11-20, a capture 1,300″ off).
-        if let t = centreFixedAt, clock().timeIntervalSince(t) > 120 { await limbCheckQuietly() }
+        // No re-centring during a capture (2026-11-23: the limb checks'
+        // corrections, measured with a 9′ field and moves that ran on, threw
+        // tiles 10′ off). The operator checks the model on all four limbs
+        // first (Go to Limb, Terminator, Top, Bottom); then tracking alone.
         defer { endStep() }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try camera.configure(exposureUs: settings.exposureUs, gain: settings.gain)
@@ -1338,8 +1339,6 @@ public final class MosaicSession: @unchecked Sendable {
         for id in ids {
             guard shouldContinue() else { break }
             guard let tile = plan.tiles.first(where: { $0.id == id }) else { continue }
-            // And again every five minutes of capture.
-            if let t = centreFixedAt, clock().timeIntervalSince(t) > 300 { await limbCheckQuietly() }
             do {
                 set(id, .moving)
                 try await goToSky(tile.pointing)
