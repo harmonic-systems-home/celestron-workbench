@@ -67,7 +67,12 @@ def load_session(folder: Path) -> tuple[dict, list[dict]]:
         if r.get("state") != "done":
             continue
         center = r.get("measured") or planned[tid]["center"]
-        tiles.append({"id": tid, "file": r["file"], "center": (center["x"], center["y"])})
+        p = planned[tid]["center"]
+        tiles.append({
+            "id": tid, "file": r["file"], "center": (center["x"], center["y"]),
+            "logged": (center["x"], center["y"]), "planned": (p["x"], p["y"]),
+            "start": r.get("start", ""),
+        })
     return plan, tiles
 
 
@@ -197,6 +202,215 @@ def pss_stack(pss: str, ser: Path, out: Path) -> bool:
     return True
 
 
+# Placement from the images ---------------------------------------------------
+
+
+def box_blur(img: np.ndarray, r: int) -> np.ndarray:
+    """A (2r+1)-square mean, edges clamped; twice is near a Gaussian."""
+    p = np.pad(img, r, mode="edge")
+    c = np.cumsum(np.cumsum(p, axis=0), axis=1)
+    c = np.pad(c, ((1, 0), (1, 0)))
+    k = 2 * r + 1
+    return (c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / (k * k)
+
+
+def detail(path: Path, step: int) -> tuple[np.ndarray, np.ndarray]:
+    """A stacked tile, every step-th pixel, band-passed (craters and the
+    limb, not the glow or a cloud's gradient); and where it has data."""
+    img = tifffile.imread(path).astype(np.float32)
+    if img.ndim == 3:
+        covered = img[..., -1] > 0 if img.shape[2] in (2, 4) else np.ones(img.shape[:2], bool)
+        img = img[..., : min(3, img.shape[2])].mean(axis=2)
+    else:
+        covered = np.ones(img.shape, bool)
+    h, w = (img.shape[0] // step) * step, (img.shape[1] // step) * step
+    small = img[:h, :w].reshape(h // step, step, w // step, step).mean(axis=(1, 3))
+    cov = covered[:h, :w].reshape(h // step, step, w // step, step).all(axis=(1, 3))
+    band = (box_blur(box_blur(small, 1), 1) - box_blur(box_blur(small, 6), 6)) * cov
+    # Less the sensor's row and column pattern, which every tile shares and
+    # which would otherwise match best at no shift or straight along a row.
+    for axis in (0, 1):
+        n = np.maximum(cov.sum(axis=axis, keepdims=True), 1)
+        band = (band - band.sum(axis=axis, keepdims=True) / n) * cov
+    return band, cov
+
+
+def overlap_match(a, ca, b, cb, dy: int, dx: int, min_share: float) -> float | None:
+    """NCC of b against a where b's pixel (y, x) is a's (y + dy, x + dx),
+    over the part both cover; None if that's too small or featureless."""
+    h, w = a.shape
+    y0, y1 = max(0, dy), min(h, h + dy)
+    x0, x1 = max(0, dx), min(w, w + dx)
+    if y1 - y0 < 8 or x1 - x0 < 8:
+        return None
+    pa, pb = a[y0:y1, x0:x1], b[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+    m = ca[y0:y1, x0:x1] & cb[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+    if m.sum() < min_share * h * w:
+        return None
+    va, vb = pa[m] - pa[m].mean(), pb[m] - pb[m].mean()
+    den = np.sqrt((va * va).sum() * (vb * vb).sum())
+    if den <= 0 or min(va.std(), vb.std()) < 1.0:
+        return None
+    return float((va * vb).sum() / den)
+
+
+def masked_ncc_map(a, ma, b, mb, min_share: float) -> np.ndarray:
+    """The correlation of b against a at every shift (no wrap-around),
+    counting only pixels both cover; -1 where the overlap is under
+    `min_share` of a frame. Index [dy, dx] (mod the padded size) means b's
+    pixel (y, x) is a's (y + dy, x + dx)."""
+    h, w = a.shape
+    H, W = 2 * h, 2 * w
+    F = lambda x: np.fft.rfft2(x, s=(H, W))
+    def corr(fa, fb):  # sum over x of A(x + d) B(x)
+        return np.fft.irfft2(fa * np.conj(fb), s=(H, W))
+    ma, mb = ma.astype(np.float32), mb.astype(np.float32)
+    a, b = a * ma, b * mb
+    fa, fa2, fma = F(a), F(a * a), F(ma)
+    fb, fb2, fmb = F(b), F(b * b), F(mb)
+    n = corr(fma, fmb)
+    sa, sb = corr(fa, fmb), corr(fma, fb)
+    num = corr(fa, fb) - sa * sb / np.maximum(n, 1)
+    va = corr(fa2, fmb) - sa * sa / np.maximum(n, 1)
+    vb = corr(fma, fb2) - sb * sb / np.maximum(n, 1)
+    out = num / np.sqrt(np.maximum(va * vb, 1e-6))
+    out[n < min_share * h * w] = -1
+    return out
+
+
+def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[dict[int, tuple[float, float]], int]:
+    """Where each tile really was, from the images alone: every pair of tiles
+    is correlated at every shift (counting only their overlap), the best
+    shift kept if it correlates well and refined at finer scale; then the
+    positions that best fit all good matches. The images fix only where
+    the tiles are against each other, so the whole is shifted to agree with
+    the log on most tiles. A tile matched to nothing keeps its logged
+    place. Returns {id: (x, y)} and the matches used."""
+    tiles = [t for t, _ in stacked]
+    coarse = [detail(p, step) for _, p in stacked]
+    fine_step = 2
+    fine = [detail(p, fine_step) for _, p in stacked]
+    n = len(tiles)
+    links = []  # (i, j, dy, dx, score): tile j's centre less tile i's, full pixels
+    for i in range(n):
+        a, ca = coarse[i]
+        if a[ca].std() < 1:
+            continue
+        h, w = a.shape
+        for j in range(i + 1, n):
+            b, cb = coarse[j]
+            if b[cb].std() < 1:
+                continue
+            # Only tiles the log puts near enough to overlap (it is right to
+            # a fraction of a frame), and any shift between them searched.
+            lx = tiles[j]["logged"][0] - tiles[i]["logged"][0]
+            ly = tiles[j]["logged"][1] - tiles[i]["logged"][1]
+            if abs(lx) > 1.3 * w * step or abs(ly) > 1.3 * h * step:
+                continue
+            m = masked_ncc_map(a, ca, b, cb, 0.06)
+            # Two tiles on one spot match on the sensor's fixed pattern alone:
+            # not near zero shift.
+            m[:6, :6] = m[:6, -6:] = m[-6:, :6] = m[-6:, -6:] = -1
+            y, x = np.unravel_index(np.argmax(m), m.shape)
+            if m[y, x] < 0.5:
+                continue
+            dy = y - m.shape[0] if y > m.shape[0] // 2 else y
+            dx = x - m.shape[1] if x > m.shape[1] // 2 else x
+            # Refine at the finer scale, a few pixels each way.
+            fa, fca = fine[i]
+            fb, fcb = fine[j]
+            k = step // fine_step
+            best = None
+            for ddy in range(-k, k + 1):
+                for ddx in range(-k, k + 1):
+                    sc = overlap_match(fa, fca, fb, fcb, dy * k + ddy, dx * k + ddx, 0.05)
+                    if sc is not None and (best is None or sc > best[0]):
+                        best = (sc, dy * k + ddy, dx * k + ddx)
+            if best and best[0] > 0.5:
+                # b's pixel (y, x) is a's (y + dy, x + dx): b's centre is a's + (dx, dy).
+                links.append((i, j, best[1] * fine_step, best[2] * fine_step, best[0]))
+    if not links:
+        return {t["id"]: t["logged"] for t in tiles}, 0
+    count = np.zeros(n, int)
+    adj: dict[int, list[int]] = {}
+    for i, j, *_ in links:
+        count[i] += 1
+        count[j] += 1
+        adj.setdefault(i, []).append(j)
+        adj.setdefault(j, []).append(i)
+    anchor = int(np.argmax(count))
+    reach, frontier = {anchor}, [anchor]
+    while frontier:
+        q = frontier.pop()
+        for r in adj.get(q, []):
+            if r not in reach:
+                reach.add(r)
+                frontier.append(r)
+    idx = {q: c for c, q in enumerate(sorted(reach))}
+    used = [l for l in links if l[0] in reach and l[1] in reach]
+    links_found = len(links)
+    for _ in range(len(used)):  # least squares, dropping matches that disagree
+        rows = len(used) + 1
+        A = np.zeros((rows, len(idx)))
+        bx, by, wts = np.zeros(rows), np.zeros(rows), np.ones(rows)
+        for r, (i, j, dy, dx, sc) in enumerate(used):
+            A[r, idx[j]], A[r, idx[i]] = 1, -1
+            bx[r], by[r], wts[r] = dx, dy, sc
+        A[-1, idx[anchor]] = 1
+        wts[-1] = 100
+        sw = np.sqrt(wts)
+        px = np.linalg.lstsq(A * sw[:, None], bx * sw, rcond=None)[0]
+        py = np.linalg.lstsq(A * sw[:, None], by * sw, rcond=None)[0]
+        res = [math.hypot(px[idx[j]] - px[idx[i]] - dx, py[idx[j]] - py[idx[i]] - dy) for i, j, dy, dx, _ in used]
+        # A false match (the Moon's texture repeats) disagrees by tens of
+        # pixels; the true ones by a few (the field turning a little as the
+        # Moon crosses the sky). Drop the worst first, one round at a time.
+        limit = max(25.0, 4 * float(np.median(res)))
+        worst = int(np.argmax(res))
+        if res[worst] <= limit:
+            break
+        used = [l for k, l in enumerate(used) if k != worst]
+    sx = float(np.median([px[idx[q]] - tiles[q]["logged"][0] for q in idx]))
+    sy = float(np.median([py[idx[q]] - tiles[q]["logged"][1] for q in idx]))
+    out = {}
+    for q, t in enumerate(tiles):
+        out[t["id"]] = (float(px[idx[q]]) - sx, float(py[idx[q]]) - sy) if q in idx else t["logged"]
+    print(f"  {links_found} pairs matched; {len(used)} agree; {len(idx)} of {n} tiles placed by them.")
+    return out, len(used)
+
+
+def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], arcsec: float, path: Path) -> None:
+    """Each tile's place from the images against where the session log put
+    it (the encoders and the Moon model) and where the plan wanted it."""
+    lines = ["id,start,file,image_x,image_y,log_off_arcsec,log_dx_arcsec,log_dy_arcsec,plan_off_arcsec"]
+    offs = []
+    for t in sorted(tiles, key=lambda t: t["start"]):
+        x, y = placed[t["id"]]
+        lx, ly = t["logged"]
+        px, py = t["planned"]
+        lo = math.hypot(x - lx, y - ly) * arcsec
+        po = math.hypot(x - px, y - py) * arcsec
+        offs.append((lo, po, t))
+        lines.append(f"{t['id']},{t['start']},{t['file']},{x:.1f},{y:.1f},{lo:.0f},{(x-lx)*arcsec:.0f},{(y-ly)*arcsec:.0f},{po:.0f}")
+    path.write_text("\n".join(lines) + "\n")
+    # How the log's positions map onto the images' (a scale off shows as a
+    # stretch that grows toward the edges).
+    L = np.array([[*placed[t["id"]], *t["logged"]] for t in tiles])
+    X = np.c_[L[:, 2:], np.ones(len(L))]
+    coef = np.linalg.lstsq(X, L[:, :2], rcond=None)[0]
+    a2 = coef[:2].T  # image ≈ a2 · logged + t
+    sx, sy = np.hypot(*a2[:, 0]), np.hypot(*a2[:, 1])
+    turn = math.degrees(math.atan2(a2[1, 0], a2[0, 0]))
+    print(f"  The images against the log: ×{sx:.3f} across, ×{sy:.3f} up and down, turned {turn:+.2f}°.")
+    lo = np.array([o[0] for o in offs])
+    po = np.array([o[1] for o in offs])
+    print(
+        f"  From the images: log off by median {np.median(lo):.0f}″, worst {lo.max():.0f}″; "
+        f"{(lo > 60).sum()} tiles over 60″. Plan off by median {np.median(po):.0f}″, worst {po.max():.0f}″."
+    )
+    print(f"  Each tile's offsets: {path}")
+
+
 # Stitching --------------------------------------------------------------------
 
 
@@ -291,15 +505,42 @@ def balance_colour(path: Path) -> tuple[float, float, float] | None:
     return tuple(float(g) for g in gains)
 
 
+def match_channels(paths: list[Path]) -> int:
+    """Gives mono stacks (the quick stack's, for tiles PSS couldn't align)
+    three channels when the others are colour: Hugin won't blend a mono
+    image with colour ones. Returns how many were changed."""
+    def channels(p: Path) -> int:
+        with tifffile.TiffFile(p) as t:
+            shape = t.pages[0].shape
+        return 1 if len(shape) == 2 else shape[2]
+    if not any(channels(p) >= 3 for p in paths):
+        return 0
+    changed = 0
+    for p in paths:
+        if channels(p) == 1:
+            img = tifffile.imread(p)
+            tifffile.imwrite(p, np.repeat(img[..., None], 3, axis=2), photometric="rgb", compression="lzw")
+            changed += 1
+    return changed
+
+
 def pad_to_frame(paths: list[Path], height: int, width: int) -> None:
     """Puts each stacked tile smaller than the frame (PSS trims each to what
     all its frames share) in the middle of a frame-sized canvas, the border
-    transparent, so all share one lens in Hugin and keep their overlaps."""
+    transparent, so all share one lens in Hugin and keep their overlaps.
+    Once any tile has a border, a full-frame one gets an opaque alpha
+    channel too: Hugin blends only images with the same channels."""
+    def shape(p: Path) -> tuple[int, ...]:
+        with tifffile.TiffFile(p) as t:
+            return t.pages[0].shape
+    shapes = {p: shape(p) for p in paths}
+    has_alpha = lambda s: len(s) == 3 and s[2] in (2, 4)
+    any_border = any(s[:2] != (height, width) or has_alpha(s) for s in shapes.values())
     for p in paths:
+        if shapes[p][:2] == (height, width) and (has_alpha(shapes[p]) or not any_border):
+            continue
         img = tifffile.imread(p)
         h, w = img.shape[:2]
-        if (h, w) == (height, width):
-            continue
         channels = 1 if img.ndim == 2 else img.shape[2]
         out = np.zeros((height, width, channels + 1), dtype=np.uint16)
         y0, x0 = (height - h) // 2, (width - w) // 2
@@ -397,7 +638,14 @@ def main() -> None:
         ids = ", ".join(str(i) for i in quick)
         print(f"  PSS found too little to align on in tiles {ids}; quick-stacked those.")
 
+    match_channels([p for _, p in stacked])
     pad_to_frame([p for _, p in stacked], plan["frameHeight"], plan["frameWidth"])
+    print("Placing the tiles from the images (every pair matched).")
+    placed, used = place_by_images(stacked)
+    print(f"  {used} matches between tiles.")
+    report_placement([t for t, _ in stacked], placed, plan["calibration"]["arcsecPerPixel"], work / "placement.csv")
+    for tile, _ in stacked:
+        tile["center"] = placed[tile["id"]]
     print("Stitching with Hugin (positions from the session log).")
     mosaic = folder / "mosaic.tif"
     try:
