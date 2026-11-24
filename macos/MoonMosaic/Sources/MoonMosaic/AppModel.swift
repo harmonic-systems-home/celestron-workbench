@@ -89,6 +89,13 @@ final class AppModel {
             session?.setDarkTiles(DarkTiles(rawValue: darkTilesMode) ?? .auto)
         }
     }
+    /// How a capture moves between tiles: "goto" or "rate".
+    var tileMovesMode: String {
+        didSet {
+            save()
+            session?.setTileMoves(TileMoves(rawValue: tileMovesMode) ?? .goto)
+        }
+    }
     /// Sun avoidance (ADR 0022 amendment 7): the scope keeps at least this
     /// far from the Sun while it is up.
     var sunMinSeparationDeg: Double {
@@ -314,6 +321,7 @@ final class AppModel {
         searchSky = d["searchSky"] as? String ?? "auto"
         sunMinSeparationDeg = d["sunMinSeparationDeg"] as? Double ?? 40
         darkTilesMode = d["darkTilesMode"] as? String ?? "auto"
+        tileMovesMode = d["tileMovesMode"] as? String ?? "goto"
         glowArcsec = d["glowArcsec"] as? Double ?? 240
         sunOverrideDeg = nil
         save()
@@ -339,7 +347,7 @@ final class AppModel {
             "simulate": simulate, "simulatedCamera": simulatedCamera, "setHandController": setHandController, "paletteMode": paletteMode, "folder": folder.path,
             "searchPattern": searchPattern.rawValue, "searchStepDeg": searchStepDeg,
             "searchReachDeg": searchReachDeg, "testMode": testMode, "testAltitudeDeg": testAltitudeDeg, "searchSky": searchSky,
-            "sunMinSeparationDeg": sunMinSeparationDeg, "darkTilesMode": darkTilesMode,
+            "sunMinSeparationDeg": sunMinSeparationDeg, "darkTilesMode": darkTilesMode, "tileMovesMode": tileMovesMode,
             "glowArcsec": glowArcsec,
         ]
         do {
@@ -476,6 +484,7 @@ final class AppModel {
         settings.surveyGain = surveyGain
         settings.minSunSeparationDeg = sunMinSeparationDeg
         settings.darkTiles = DarkTiles(rawValue: darkTilesMode) ?? .auto
+        settings.tileMoves = TileMoves(rawValue: tileMovesMode) ?? .goto
         settings.glowArcsec = glowArcsec
         // Rehearsing: the clock runs from the next time the Moon is high here.
         let realTime: @Sendable () -> Date = { Date() }

@@ -820,10 +820,16 @@ impl Controller {
         let rate = self.smoothed(a.axis).unwrap_or(0.0);
         let signed = rate * a.direction.sign();
         // A servo may reverse briefly as it settles near a goto's target.
+        // An approach leg starts the margin from its target, give or take
+        // where the leg before settled, while the smoothed rate still holds
+        // that leg's motion the other way (2026-11-16 and the simulator:
+        // the new leg's first moments, before its first read, latched
+        // OppositeMotion).
+        // Until the leg's first read, it is where it started.
         let near_target = a.goto.as_ref().is_some_and(|g| {
-            g.position.is_some_and(|(_, p)| {
-                units_to_deg(units_between(g.leg_target(), p).abs()) <= c.approach_margin_deg
-            })
+            let p = g.position.map_or(g.leg_start, |(_, p)| p);
+            units_to_deg(units_between(g.leg_target(), p).abs())
+                <= c.approach_margin_deg + c.goto_tolerance_deg
         });
         if signed < -c.motion_deg_s && !near_target {
             return self.fault(

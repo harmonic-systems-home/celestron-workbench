@@ -1140,6 +1140,12 @@ struct SettingsView: View {
                 }
                 Text("Takes effect at the next Plan. By day earthshine never shows, so Auto leaves them out.")
                     .font(.caption).foregroundStyle(.secondary)
+                Picker("Moves between tiles", selection: $model.tileMovesMode) {
+                    Text("Gotos to the motor position").tag("goto")
+                    Text("Rate moves on the tracking").tag("rate")
+                }
+                Text("Gotos land within a fraction of an arcsecond however slowly the hand controller answers, each aimed at where the tile will be when it ends; tracking pauses for them. Rate moves keep tracking on but depend on the timing of the stop.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Session") {
                 Toggle("Rehearse with the simulated mount and camera", isOn: $model.simulate)

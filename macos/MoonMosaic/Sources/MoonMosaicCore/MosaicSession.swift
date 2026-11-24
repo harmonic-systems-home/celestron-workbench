@@ -4,6 +4,13 @@ public enum DarkTiles: String, Sendable, CaseIterable {
     case auto, include, omit
 }
 
+/// How a capture moves between tiles: the motor controllers' own gotos to
+/// where the tile will be when the goto ends, or rate moves on top of the
+/// tracking (timed legs, corrected).
+public enum TileMoves: String, Sendable, CaseIterable {
+    case goto, rate
+}
+
 public struct MosaicSettings: Sendable {
     public var site: Site
     /// The telescope's focal length, for the first guess at the image scale.
@@ -47,6 +54,8 @@ public struct MosaicSettings: Sendable {
     /// The dark side's tiles: kept only when earthshine was seen (and never
     /// by day), always kept and shot with the rest, or always left out.
     public var darkTiles: DarkTiles = .auto
+    /// How a capture moves between tiles.
+    public var tileMoves: TileMoves = .goto
 
     public init(site: Site) {
         self.site = site
@@ -137,6 +146,11 @@ public final class MosaicSession: @unchecked Sendable {
     /// When the last app move ended (wall clock), for waits on the tube's
     /// ringing.
     var lastMoveEnd = Date.distantPast
+    /// How long each axis's tile goto takes, from asking to done (seconds,
+    /// session clock), learnt as a capture goes.
+    var gotoSeconds = [1.5, 1.5]
+    /// The same for a short goto that catches an axis up.
+    var touchSeconds = 1.0
     /// How long a rate move's leg runs on past its time (s), learned from
     /// the legs themselves; its sleep is cut short by this much.
     var legLatency = 0.0
@@ -272,6 +286,7 @@ public final class MosaicSession: @unchecked Sendable {
 
     /// What happens to the dark side's tiles (for the next Plan).
     public func setDarkTiles(_ d: DarkTiles) { settings.darkTiles = d }
+    public func setTileMoves(_ m: TileMoves) { settings.tileMoves = m }
 
     /// The glow beyond the sunlit limb the plan covers (″).
     public func setGlow(_ arcsec: Double) { settings.glowArcsec = max(0, arcsec) }
@@ -1341,14 +1356,19 @@ public final class MosaicSession: @unchecked Sendable {
             guard let tile = plan.tiles.first(where: { $0.id == id }) else { continue }
             do {
                 set(id, .moving)
-                try await goToSky(tile.pointing)
-                // Track during the video at the tile's own rate, so the
-                // Moon holds still on the sensor (the move left the Moon's
-                // centre's rate on).
-                do {
-                    try await track(tile.pointing, correct: false)
-                } catch {
-                    onEvent(.message("Tile \(id): couldn't start tracking (\(error)); capturing untracked."))
+                if settings.tileMoves == .goto {
+                    // Ends tracking at the tile's own rate, settled.
+                    try await gotoTile(tile.pointing)
+                } else {
+                    try await goToSky(tile.pointing)
+                    // Track during the video at the tile's own rate, so the
+                    // Moon holds still on the sensor (the move left the
+                    // Moon's centre's rate on).
+                    do {
+                        try await track(tile.pointing, correct: false)
+                    } catch {
+                        onEvent(.message("Tile \(id): couldn't start tracking (\(error)); capturing untracked."))
+                    }
                 }
                 set(id, .capturing)
                 let r = try await capture(tile, into: folder)
@@ -1566,6 +1586,69 @@ public final class MosaicSession: @unchecked Sendable {
         try await Task.sleep(for: .seconds(settings.settleSeconds))
     }
 
+    /// Aims `sky` (relative to the Moon's centre) by the motor controllers'
+    /// own gotos, then tracks it and waits out the settle. Each goto lands
+    /// within a unit of its target whatever the command's delay (O14), so
+    /// the hand controller's slow replies can't make it run on (2026-11-23:
+    /// timed legs went 3-4× long). The tracking stops for the gotos, so
+    /// both aim at where the tile will be when the second one ends (the
+    /// gotos' durations learnt as the capture goes); any lag is the next
+    /// tile's goto's to take up, as every goto aims at an absolute target.
+    /// Each axis ends turning the way it tracks (the approach option: one
+    /// that must go back goes past and returns), so the gears are engaged
+    /// when tracking restarts. Anti-backlash doesn't act on these gotos.
+    public func gotoTile(_ sky: SkyOffset) async throws {
+        let r = moonRate(at: clock())
+        let rates = [r.az, r.alt]
+        let ways: [MountSession.Direction] = rates.map { $0 >= 0 ? .positive : .negative }
+        // How fast each axis's aim runs away on the sky (″ per second).
+        let cosAlt = cos(((try? target(sky, at: clock()))?.alt ?? 0) * .pi / 180)
+        let speeds = [abs(r.az) * 3600 * max(cosAlt, 0.1), abs(r.alt) * 3600]
+        // Arming ends the tracking; the gotos start from reads made after.
+        try await armForStep()
+        let since = Date()
+        let axes: [MountSession.Axis] = [.azimuth, .altitude]
+        // When each axis's goto aimed to be right: both at once, when the
+        // second ends.
+        var aimed = [Date](repeating: .distantPast, count: 2)
+        func go(_ i: Int, at when: Date, learn: inout Double) async throws {
+            let aim = try target(sky, at: when)
+            let started = clock()
+            try await moveAxis(axes[i], to: i == 0 ? aim.az : aim.alt, approach: ways[i], fast: true, readSince: since)
+            learn = 0.7 * learn + 0.3 * min(clock().timeIntervalSince(started), 10)
+            aimed[i] = when
+        }
+        var end = clock().addingTimeInterval(gotoSeconds[0] + gotoSeconds[1])
+        for i in 0..<2 {
+            end = max(end, clock().addingTimeInterval(gotoSeconds[i...].reduce(0, +)))
+            try await go(i, at: end, learn: &gotoSeconds[i])
+        }
+        // An axis whose goto ended before its aim's time is behind the Moon
+        // once the other's is done: a short goto forwards (the tracking
+        // way, one leg) puts it back, at most twice.
+        for _ in 0..<2 {
+            let now = clock()
+            let lag = (0..<2).map { speeds[$0] * now.timeIntervalSince(aimed[$0]) }
+            guard let worst = lag.indices.max(by: { lag[$0] < lag[$1] }), lag[worst] > 6 else { break }
+            try await go(worst, at: now.addingTimeInterval(touchSeconds), learn: &touchSeconds)
+        }
+        // Ended early: wait for the tile to come to where they aimed.
+        let weight = speeds.reduce(0, +)
+        if weight > 0 {
+            let mean = (0..<2).map { speeds[$0] * aimed[$0].timeIntervalSince(clock()) }.reduce(0, +) / weight
+            if mean > 0 { try await Task.sleep(for: .seconds(min(mean, 5))) }
+        }
+        let off = (0..<2).map { speeds[$0] * clock().timeIntervalSince(aimed[$0]) }
+        if off.map(abs).max() ?? 0 > 15 {
+            onEvent(.message(String(format: "The tile's gotos ended %.0f″ and %.0f″ behind the Moon (azimuth, altitude).", off[0], off[1])))
+        }
+        let asked = Date()
+        try await track(sky, correct: false)
+        // The video waits for the tracking to be under way, then the settle.
+        _ = await sentTime(of: asked)
+        try await Task.sleep(for: .seconds(settings.settleSeconds))
+    }
+
     /// Arcseconds per pixel: calibrated, or from the pixel size and focal length.
     private var scaleGuess: Double {
         calibration?.arcsecPerPixel ?? 206.265 * camera.info.pixelSizeUm / settings.focalLengthMm
@@ -1600,11 +1683,17 @@ public final class MosaicSession: @unchecked Sendable {
     /// 4): in attended operation a fault never ends the step. The fault is
     /// cleared once the hand controller answers again, and the move is
     /// re-planned from a fresh position and sent again.
+    /// `readSince`: plan from a read made after this moment (the tracking
+    /// ran until then, so an older read is behind). `fast`: the motor
+    /// controllers' fast goto (about 0.7 °/s over 0.2°, O14).
     func moveAxis(
-        _ axis: MountSession.Axis, to target: Double, approach way: MountSession.Direction?
+        _ axis: MountSession.Axis, to target: Double, approach way: MountSession.Direction?,
+        fast: Bool = false, readSince: Date? = nil
     ) async throws {
         for attempt in 1...Self.moveAttempts {
-            let position = try await freshPosition()
+            if (try? mount.status().state) != "Armed" { try await armForStep() }
+            let position =
+                if let readSince { try await readAfter(readSince).p } else { try await freshPosition() }
             let delta = wrap180(target - position[axis == .azimuth ? 0 : 1])
             if abs(delta) < 0.000_05 { return }
             let index = axis == .azimuth ? 0 : 1
@@ -1617,7 +1706,7 @@ public final class MosaicSession: @unchecked Sendable {
                 // Tracking (during a video) leaves the mount disarmed: arm
                 // again, which also stops the tracking.
                 if (try? mount.status().state) != "Armed" { try await armForStep() }
-                try await retrying { try self.mount.goto(axis, by: delta, approach: way) }
+                try await retrying { try self.mount.goto(axis, by: delta, fast: fast, approach: way) }
                 try await waitForMotionToEnd()
                 lastMoveEnd = Date()
                 return

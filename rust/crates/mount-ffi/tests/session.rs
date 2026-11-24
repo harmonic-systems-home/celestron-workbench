@@ -351,3 +351,56 @@ fn a_timed_leg_reads_no_positions_and_reports_when_it_went_out() {
     assert!(s["last_fault"].is_null(), "{s}");
     close(id);
 }
+
+/// A tile's goto (Moon Mosaic): fast, ending the way the axis tracks, on
+/// both axes and both ways; a goto that must go back goes past and returns.
+/// Neither leg is taken for motion opposite to the command.
+#[test]
+fn fast_gotos_ending_one_way_run_both_legs_without_a_fault() {
+    let r = open_json(
+        r#"{"port": "simulate", "safety": {"max_goto_deg": 1.0, "min_altitude_deg": -90, "max_altitude_deg": 90}}"#,
+    );
+    let id = r["session"].as_u64().unwrap();
+    wait(id, 2_000, |s| s["positions_deg"].is_array());
+    sleep(Duration::from_millis(600));
+    command_json(id, r#"{"op": "reference", "altitude_deg": 30.0}"#);
+    assert_eq!(arm(id)["ok"], true);
+    for (axis, i) in [("azimuth", 0), ("altitude", 1)] {
+        for delta in [0.12, -0.12, -0.3, 0.3] {
+            let before = wait(id, 2_000, |s| s["positions_deg"].is_array())["positions_deg"][i]
+                .as_f64()
+                .unwrap();
+            let end = Instant::now() + Duration::from_millis(3_000);
+            let g = loop {
+                let g = command_json(
+                    id,
+                    &format!(
+                        r#"{{"op": "goto", "axis": "{axis}", "delta_deg": {delta}, "fast": true, "approach": "positive"}}"#
+                    ),
+                );
+                if g["ok"] == true || Instant::now() > end {
+                    break g;
+                }
+                sleep(Duration::from_millis(50));
+            };
+            assert_eq!(g["ok"], true, "{g}");
+            let s = wait(id, 10_000, |s| {
+                s["state"] == "FaultLatched"
+                    || (s["state"] == "Armed"
+                        && s["last_record"]["stages"]
+                            .as_array()
+                            .and_then(|st| st.last())
+                            .is_some_and(|last| last[0] == "completed"))
+            });
+            assert_eq!(s["state"], "Armed", "{axis} {delta}: {s}");
+            sleep(Duration::from_millis(400));
+            let after = status_json(id)["positions_deg"][i].as_f64().unwrap();
+            let moved = (after - before + 540.0).rem_euclid(360.0) - 180.0;
+            assert!(
+                (moved - delta).abs() < 0.002,
+                "{axis} {delta}: {before} -> {after}"
+            );
+        }
+    }
+    close(id);
+}

@@ -226,6 +226,8 @@ impl Session {
         // Encoder reads pause for up to a second or so: between a goto's
         // watch and its stop, and when the hand controller stalls (O7).
         safety["imu_max_age_ms"] = json!(2_500);
+        // Fast gotos end within a unit of their target (O14, ADR 0014).
+        safety["allow_fast_goto"] = json!(true);
         merge(&mut safety, &options.safety);
         safety["encoders_only"] = json!(true);
         let safety: SafetyConfig =
