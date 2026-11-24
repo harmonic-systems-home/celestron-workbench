@@ -17,7 +17,9 @@
    orientation and scale, centred on the Moon.
 3. Balance a colour camera's channels (its raw green runs strong), so the
    lit Moon comes out grey.
-4. Write <session>/mosaic.tif, 16 bits per channel. Work files go in
+4. Turn it to the sky's view, altitude up: the calibration's camera turn and
+   mirroring (a star diagonal) undone, to the nearest quarter turn.
+5. Write <session>/mosaic.tif, 16 bits per channel. Work files go in
    <session>/processing/; stacked tiles there are reused on a second run.
 
 Reads session.ndjson (written by the app): the last plan line, and for each
@@ -505,6 +507,41 @@ def balance_colour(path: Path) -> tuple[float, float, float] | None:
     return tuple(float(g) for g in gains)
 
 
+def to_sky_view(path: Path, cal: dict) -> str:
+    """Turns and flips the mosaic (camera pixels) to the view on the sky:
+    azimuth to the right, altitude up, unmirrored. The calibration maps sky
+    offsets to pixel offsets, and a feature at pixel offset p is at sky
+    offset -M⁻¹p, so the view is D·(-M⁻¹) with D flipping y (rows count
+    down). Done to the nearest quarter turn, without resampling. Returns
+    what was done."""
+    m = np.array([[cal["a"], cal["b"]], [cal["c"], cal["d"]]], float)
+    t = np.diag([1.0, -1.0]) @ -np.linalg.inv(m)
+    t /= math.sqrt(abs(np.linalg.det(t)))
+    swap = abs(t[0, 1]) > abs(t[0, 0])
+    q = np.round(t[:, ::-1] if swap else t)  # the signs, after any swap
+    snapped = np.array([[0, q[0, 0]], [q[1, 1], 0]]) if swap else q
+    mirrored = np.linalg.det(t) < 0
+    img = tifffile.imread(path)
+    if swap:
+        img = np.swapaxes(img, 0, 1)
+    if q[0, 0] < 0:
+        img = img[:, ::-1]
+    if q[1, 1] < 0:
+        img = img[::-1, :]
+    img = np.ascontiguousarray(img)
+    if img.ndim == 3:
+        extras = ["unassalpha"] * (img.shape[2] - 3)
+        tifffile.imwrite(path, img, photometric="rgb", extrasamples=extras or None, compression="lzw")
+    else:
+        tifffile.imwrite(path, img, compression="lzw")
+    left = math.degrees(math.atan2(*(t @ np.linalg.inv(snapped))[[1, 0], 0]))
+    return (
+        f"{'unmirrored and ' if mirrored else ''}turned to altitude up "
+        f"({'swapped, ' if swap else ''}{'flipped left-right, ' if q[0, 0] < 0 else ''}"
+        f"{'flipped top-bottom, ' if q[1, 1] < 0 else ''}{abs(left):.1f}° of turn left)"
+    )
+
+
 def match_channels(paths: list[Path]) -> int:
     """Gives mono stacks (the quick stack's, for tiles PSS couldn't align)
     three channels when the others are colour: Hugin won't blend a mono
@@ -658,6 +695,7 @@ def main() -> None:
     gains = balance_colour(mosaic)
     if gains:
         print("  Colour balanced: red ×{:.2f}, green ×{:.2f}, blue ×{:.2f}.".format(*gains))
+    print("  " + to_sky_view(mosaic, plan["calibration"]).capitalize() + ".")
     if reset:
         ids = ", ".join(str(i) for i in sorted(reset))
         print(f"  Placed from the log alone (no reliable match): tiles {ids}.")
