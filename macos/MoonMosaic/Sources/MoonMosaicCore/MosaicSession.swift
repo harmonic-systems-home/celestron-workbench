@@ -151,6 +151,9 @@ public final class MosaicSession: @unchecked Sendable {
     var gotoSeconds = [1.5, 1.5]
     /// The same for a short goto that catches an axis up.
     var touchSeconds = 1.0
+    /// Where Go to Top and Go to Bottom found their limbs: when, and how far
+    /// out from the model's centre (″, along each one's own way).
+    var edgeLimbs: [Feature: (time: Date, distance: Double)] = [:]
     /// How long a rate move's leg runs on past its time (s), learned from
     /// the legs themselves; its sleep is cut short by this much.
     var legLatency = 0.0
@@ -1598,11 +1601,29 @@ public final class MosaicSession: @unchecked Sendable {
     /// that must go back goes past and returns), so the gears are engaged
     /// when tracking restarts. Anti-backlash doesn't act on these gotos.
     public func gotoTile(_ sky: SkyOffset) async throws {
+        let off = try await gotoAim { try self.target(sky, at: $0) }
+        if off.map(abs).max() ?? 0 > 15 {
+            onEvent(.message(String(format: "The tile's gotos ended %.0f″ and %.0f″ behind the Moon (azimuth, altitude).", off[0], off[1])))
+        }
+        let asked = Date()
+        try await track(sky, correct: false)
+        // The video waits for the tracking to be under way, then the settle.
+        _ = await sentTime(of: asked)
+        try await Task.sleep(for: .seconds(settings.settleSeconds))
+    }
+
+    /// The motor controllers' fast gotos to `aim` (axis degrees, for a
+    /// moment), each axis ending the way the Moon turns it, both aimed at
+    /// when the second ends; then short gotos forward for an axis left
+    /// behind, and a wait if they ended early (`gotoTile`). Leaves the
+    /// tracking off; returns how far behind its aim each axis ended (″ on
+    /// the sky, azimuth and altitude).
+    func gotoAim(_ aimAt: (Date) throws -> (az: Double, alt: Double)) async throws -> [Double] {
         let r = moonRate(at: clock())
         let rates = [r.az, r.alt]
         let ways: [MountSession.Direction] = rates.map { $0 >= 0 ? .positive : .negative }
         // How fast each axis's aim runs away on the sky (″ per second).
-        let cosAlt = cos(((try? target(sky, at: clock()))?.alt ?? 0) * .pi / 180)
+        let cosAlt = cos(((try? aimAt(clock()))?.alt ?? 0) * .pi / 180)
         let speeds = [abs(r.az) * 3600 * max(cosAlt, 0.1), abs(r.alt) * 3600]
         // Arming ends the tracking; the gotos start from reads made after.
         try await armForStep()
@@ -1612,7 +1633,7 @@ public final class MosaicSession: @unchecked Sendable {
         // second ends.
         var aimed = [Date](repeating: .distantPast, count: 2)
         func go(_ i: Int, at when: Date, learn: inout Double) async throws {
-            let aim = try target(sky, at: when)
+            let aim = try aimAt(when)
             let started = clock()
             try await moveAxis(axes[i], to: i == 0 ? aim.az : aim.alt, approach: ways[i], fast: true, readSince: since)
             learn = 0.7 * learn + 0.3 * min(clock().timeIntervalSince(started), 10)
@@ -1632,21 +1653,13 @@ public final class MosaicSession: @unchecked Sendable {
             guard let worst = lag.indices.max(by: { lag[$0] < lag[$1] }), lag[worst] > 6 else { break }
             try await go(worst, at: now.addingTimeInterval(touchSeconds), learn: &touchSeconds)
         }
-        // Ended early: wait for the tile to come to where they aimed.
+        // Ended early: wait for the aim to come to where they went.
         let weight = speeds.reduce(0, +)
         if weight > 0 {
             let mean = (0..<2).map { speeds[$0] * aimed[$0].timeIntervalSince(clock()) }.reduce(0, +) / weight
             if mean > 0 { try await Task.sleep(for: .seconds(min(mean, 5))) }
         }
-        let off = (0..<2).map { speeds[$0] * clock().timeIntervalSince(aimed[$0]) }
-        if off.map(abs).max() ?? 0 > 15 {
-            onEvent(.message(String(format: "The tile's gotos ended %.0f″ and %.0f″ behind the Moon (azimuth, altitude).", off[0], off[1])))
-        }
-        let asked = Date()
-        try await track(sky, correct: false)
-        // The video waits for the tracking to be under way, then the settle.
-        _ = await sentTime(of: asked)
-        try await Task.sleep(for: .seconds(settings.settleSeconds))
+        return (0..<2).map { speeds[$0] * clock().timeIntervalSince(aimed[$0]) }
     }
 
     /// Arcseconds per pixel: calibrated, or from the pixel size and focal length.

@@ -8,6 +8,20 @@ import Testing
 /// No Here is needed. Checked against the simulated camera's true mapping.
 @Test(.timeLimit(.minutes(3)), arguments: [(0.0, true), (137.0, false), (250.0, true)])
 func orientCameraFindsScaleTurnAndMirroring(turn: Double, diagonal: Bool) async throws {
+    try await orientCamera(turn: turn, diagonal: diagonal, slide: (0, 0), tolerance: 0.05)
+}
+
+/// The real Moon sliding against the model (a mount not level, 2026-11-20:
+/// 1–2″/s): the goto's encoders give the scale, not the drift's length,
+/// which the slide's error goes into (2026-11-23, the scope: 5% off).
+@Test(.timeLimit(.minutes(3)), arguments: [(30.0, true), (200.0, false)])
+func orientCameraScaleIsTheGotosWithTheMoonSliding(turn: Double, diagonal: Bool) async throws {
+    try await orientCamera(turn: turn, diagonal: diagonal, slide: (1.2, -0.8), tolerance: 0.03)
+}
+
+private func orientCamera(
+    turn: Double, diagonal: Bool, slide: (x: Double, y: Double), tolerance: Double
+) async throws {
     let site = Site(latitudeDeg: 40, longitudeDeg: -100)
     var t = Date(timeIntervalSince1970: 1_793_491_200)
     for _ in 0..<(24 * 30) {
@@ -42,8 +56,10 @@ func orientCameraFindsScaleTurnAndMirroring(turn: Double, diagonal: Bool) async 
         if let r = st.tracking, let age = st.positionsAgeMs { p = [p[0] + r[0] * Double(age) / 1000, p[1] + r[1] * Double(age) / 1000] }
         let o = session.offset(of: p, at: clock())
         let alt = Ephemeris.moon(at: clock(), from: site).horizontal.altDeg
+        let t = Date().timeIntervalSince(started)
         return (
-            -300 + wrap180(o.az - o0.az) * cos(alt * .pi / 180) * 3600, 100 + (o.alt - o0.alt) * 3600
+            -300 + wrap180(o.az - o0.az) * cos(alt * .pi / 180) * 3600 - slide.x * t,
+            100 + (o.alt - o0.alt) * 3600 - slide.y * t
         )
     }
     let result = try await session.orientCamera()
@@ -58,6 +74,6 @@ func orientCameraFindsScaleTurnAndMirroring(turn: Double, diagonal: Bool) async 
         let truth = ((-s.x * d + s.y * b) / det, (-s.y * a + s.x * cc) / det)
         let got = result.calibration.image(for: s)
         let err = hypot(got.x - truth.0, got.y - truth.1) / hypot(truth.0, truth.1)
-        #expect(err < 0.05, "for \(s): got \(got), true \(truth)")
+        #expect(err < tolerance, "for \(s): got \(got), true \(truth)")
     }
 }

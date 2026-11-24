@@ -510,6 +510,19 @@ Near full there is no terminator, and the bright limb's direction is undefined.
   running fit, and is never replaced by one measurement. Rejected measurements
   are logged. Every map is logged, so a bad one can be reverted.
 - The same measurements give the backlash on each axis.
+- **2026-11-24: the scale comes from a goto, not the drift.** On 2026-11-23 the
+  drift's scale came out 0.293″/px where the stitched images said 0.278 (5% big,
+  the same along rows and between them; the turn was right to 0.35°). The
+  drift's length on the sky is the model's Moon motion less the hold's slide,
+  and their error goes into the scale. Orient Camera's nudge across the drift is
+  now one motor-controller goto of up to a third of the frame (eight frame pairs
+  averaged for the seeing), each axis ending the way
+  it tracks, so the encoders measure the move exactly with the gears' slack taken
+  up the same way at both ends. Its image shift gives the scale and the turn; the
+  drift's way only settles mirroring, and the drift must agree within about 15%
+  and 10°. Go to Top and Go to Bottom now find their limb's sharp edge and log how
+  far it is from the model's centre; together they log the Moon's diameter
+  against the ephemeris's, a check on the encoders, the scale and the model.
 
 ### Time budget
 

@@ -79,6 +79,73 @@ extension MosaicSession {
             name = c.map { String(format: "%@ (Sun %.0f° up over it)", $0.crater.name, $0.sunAltitudeDeg) } ?? "the crater"
         }
         onEvent(.message(String(format: "At %@: %.0f″, %.0f″ from the Moon's centre.", name, o.x, o.y)))
+        if feature == .top || feature == .bottom { try await measureEdgeLimb(feature, at: o) }
+    }
+
+    /// Where the limb in view lies from the model's centre, along `aim`'s
+    /// way, from its sharp edge (`LimbEdge`) and the encoders. Top and
+    /// Bottom together measure the Moon's diameter, which the ephemeris
+    /// knows to 0.1%: the encoders' distance between the two, plus the
+    /// limbs' places in the frames through the camera's scale, plus the
+    /// model's drift in the minutes between. A check on the lot; logged.
+    func measureEdgeLimb(_ feature: Feature, at aim: SkyOffset) async throws {
+        guard let calibration, let here else { return }
+        try camera.configure(exposureUs: settings.exposureUs, gain: settings.gain)
+        try camera.start()
+        defer { camera.stop() }
+        let r = here.moon.diameterDeg / 2 * 3600
+        let n = max(hypot(aim.x, aim.y), 1e-9)
+        let out = SkyOffset(x: aim.x / n, y: aim.y / n)
+        let origin = (here.time, [here.azimuthDeg, here.altitudeDeg])
+        var shifts: [Double] = []
+        for _ in 0..<3 {
+            let f = try await grabFrame()
+            let read = try await readAfter(Date().addingTimeInterval(-0.3), limit: 2)
+            // Carried to the frame's moment at the tracking rate.
+            let rate = ((try? mount.status().tracking) ?? nil) ?? [0, 0]
+            let ahead = f.time.timeIntervalSince(read.wall)
+            let p = [read.p[0] + rate[0] * ahead, read.p[1] + rate[1] * ahead]
+            let pointing = relativeMove(from: origin, to: (clock().addingTimeInterval(f.time.timeIntervalSinceNow), p))
+            // Each edge point on a circle of the Moon's radius: how far its
+            // centre then sits out along the way (the arc's curve taken out).
+            for pt in LimbEdge.points(f, pointing: pointing, calibration: calibration, outward: out) {
+                let a = pt.sky.x * out.x + pt.sky.y * out.y
+                let b = pt.sky.y * out.x - pt.sky.x * out.y
+                guard abs(b) < 0.9 * r else { continue }
+                shifts.append(a - (r * r - b * b).squareRoot())
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        let which = feature == .top ? "Top" : "Bottom"
+        guard shifts.count >= 30 else {
+            onEvent(.message("\(which): the limb wasn't sharp in view (\(shifts.count) edge points); not measured."))
+            return
+        }
+        shifts.sort()
+        let shift = shifts[shifts.count / 2]
+        let spread = shifts[shifts.count * 3 / 4] - shifts[shifts.count / 4]
+        let now = clock()
+        edgeLimbs[feature] = (now, r + shift)
+        var record: [String: Any] = [
+            "time": Self.fileStamp(now), "feature": feature.rawValue, "way": [out.x, out.y], "radius": r,
+            "distance": r + shift, "points": shifts.count, "spread": spread,
+            "arcsecPerPixel": calibration.arcsecPerPixel,
+        ]
+        var text = String(
+            format: "%@ limb %.0f″ from the model's centre against the Moon's radius of %.0f″ (%+.0f″; %d edge points)",
+            which, r + shift, r, shift, shifts.count)
+        let other: Feature = feature == .top ? .bottom : .top
+        if let o = edgeLimbs[other], now.timeIntervalSince(o.time) < 20 * 60 {
+            let d = r + shift + o.distance
+            let minutes = now.timeIntervalSince(o.time) / 60
+            record["diameter"] = d
+            record["minutesApart"] = minutes
+            text += String(
+                format: ". With %@'s: the diameter measures %.0f″ against %.0f″ (%+.0f″, %+.1f%%; %.1f min apart, any drift of the model meanwhile counts too)",
+                other == .top ? "Top" : "Bottom", d, 2 * r, d - 2 * r, (d / (2 * r) - 1) * 100, minutes)
+        }
+        note("edge", record)
+        onEvent(.message(text + "."))
     }
 
     /// Recheck (step 8): an SCT focuses by moving its main mirror, which

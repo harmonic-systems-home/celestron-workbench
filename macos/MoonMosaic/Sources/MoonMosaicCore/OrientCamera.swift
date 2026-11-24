@@ -3,13 +3,14 @@ import Foundation
 /// Orient Camera (ADR 0022 amendment 7): how the camera sees the sky, from
 /// the Moon's own motion. Needs no Here and no focal length.
 /// 1. **Drift.** From the Moon held by tracking, tracking pauses and frames
-///    follow its drift. The ephemeris gives the motion exactly, so the
-///    image's motion gives the scale and the camera's turn.
+///    follow its drift: roughly the scale, and the camera's turn.
 /// 2. **Back.** A goto to where the scope was against the Moon (Undo's move),
-///    and tracking again.
-/// 3. **One nudge across the drift.** Extra tracking rate for a moment: the
-///    image moves one way if the camera sees the sky directly and the other
-///    way if it is mirrored (a star diagonal). That settles mirroring.
+///    and tracking again; a hold measures how the image drifts while tracking.
+/// 3. **One goto across the drift**, a third of the frame, by the motor
+///    controllers' gotos: the encoders measure it exactly, so its image shift
+///    gives the scale and the turn. The image moves one way if the camera
+///    sees the sky directly and the other way if it is mirrored (a star
+///    diagonal): with the drift's way, that settles mirroring.
 /// 4. **Back again**, and tracking on.
 extension MosaicSession {
     public struct Orientation: Sendable {
@@ -30,6 +31,9 @@ extension MosaicSession {
         let alt = Self.moonAxes(at: b.0, settings.site).alt
         return SkyOffset(x: wrap180(ob.az - oa.az) * cos(alt * .pi / 180) * 3600, y: wrap180(ob.alt - oa.alt) * 3600)
     }
+
+    /// Frame pairs across Orient Camera's goto, averaged for the seeing.
+    static let gotoPairs = 8
 
     @discardableResult
     public func orientCamera() async throws -> Orientation {
@@ -229,10 +233,10 @@ extension MosaicSession {
             let scale = hypot(dSky.x, dSky.y) / hypot(dPx.x, dPx.y)
             // The two maps the drift allows: a turn and a scale, seen directly
             // or mirrored (reflected across the image's x axis, then turned).
-            func similarity(mirrored: Bool) -> CameraCalibration {
-                let k = hypot(dPx.x, dPx.y) / hypot(dSky.x, dSky.y)
-                let s = mirrored ? SkyOffset(x: dSky.x, y: -dSky.y) : dSky
-                let phi = atan2(dPx.y, dPx.x) - atan2(s.y, s.x)
+            func similarity(_ sky: SkyOffset, _ px: PixelOffset, mirrored: Bool) -> CameraCalibration {
+                let k = hypot(px.x, px.y) / hypot(sky.x, sky.y)
+                let s = mirrored ? SkyOffset(x: sky.x, y: -sky.y) : sky
+                let phi = atan2(px.y, px.x) - atan2(s.y, s.x)
                 let (c, sn) = (cos(phi) * k, sin(phi) * k)
                 // M = k R(phi) F, F = diag(1, −1) when mirrored.
                 let f = mirrored ? -1.0 : 1.0
@@ -240,57 +244,122 @@ extension MosaicSession {
             }
             // (Which one is "mirrored" is the map's own determinant: the
             // image's y runs down while the sky's runs up.)
-            let candidates = [similarity(mirrored: false), similarity(mirrored: true)]
+            let candidates = [similarity(dSky, dPx, mirrored: false), similarity(dSky, dPx, mirrored: true)]
             let direct = candidates.first { !$0.mirrored } ?? candidates[0]
             let mirrored = candidates.first { $0.mirrored } ?? candidates[1]
 
-            // 3. One nudge across the drift, about an eighth of the frame.
-            onEvent(.detail("One nudge across the drift, to tell mirrored from direct"))
-            let size = 0.12 * short * scale
+            // 3. One goto across the drift, up to a third of the frame, by the
+            // motor controllers' fast gotos: the encoders measure it to a
+            // unit (0.08″), and it starts and ends with each axis turning
+            // the way it tracks, the gears' slack taken up the same way, so
+            // the tube moved as they did. Its image shift gives the scale
+            // and the turn; the drift's way tells mirrored from direct.
+            // (Until 2026-11-24 the scale was the drift's: its length on
+            // the sky is the model's Moon motion less the hold's slide, and
+            // their error went straight into it. On the scope, 0.293″/px,
+            // where the stitched images said 0.278, 5% off; and a rate
+            // nudge's size couldn't be trusted at all: anti-backlash.)
+            onEvent(.detail("One goto across the drift, for the scale and to tell mirrored from direct"))
+            // A third of the frame, or less if the frame matching's square
+            // (a power of two, of the frame binned 2×2, at most 512) would
+            // hold too little of both frames: about 300 px on the ASI662's
+            // 1080, 77 on the test camera's 360.
+            var crop = 1
+            while crop * 2 <= min(camera.info.width, camera.info.height) / 2 && crop < 512 { crop *= 2 }
+            let size = min(short / 3, 0.6 * Double(crop)) * scale
             let n = hypot(dSky.x, dSky.y)
             var across = SkyOffset(x: -dSky.y / n * size, y: dSky.x / n * size)
-            // The way that keeps azimuth turning the way it tracks: a
-            // reversal takes up the gears' backlash, which the motor
-            // encoders count but the tube doesn't follow.
+            // The way that keeps azimuth turning the way it tracks: the goto
+            // needn't go past and back.
             if across.x * moonRate(at: clock()).az < 0 { across = SkyOffset(x: -across.x, y: -across.y) }
-            let (f0, _) = (try await grabFrame(), ())
+            // Several frames at each end, each with the encoders while
+            // tracking (which holds the pointing against the model's Moon):
+            // a frame's seeing tip-tilt (RMS ~1″, 3–4 px on the scope) would
+            // be a few % of the goto's shift from one pair.
+            func frames() async throws -> [(Frame, (Date, [Double]))] {
+                var out: [(Frame, (Date, [Double]))] = []
+                for k in 0..<Self.gotoPairs {
+                    if k > 0 { try await Task.sleep(for: .milliseconds(250)) }
+                    let f = try await grabFrame()
+                    let r = try await reading()
+                    out.append((f, (clock().addingTimeInterval(f.time.timeIntervalSinceNow), r.1)))
+                }
+                return out
+            }
+            let before = try await frames()
             let r0 = try await reading()
-            let seconds = 2.0
-            try trackMoon(extra: SkyOffset(x: across.x / seconds, y: across.y / seconds))
-            try await Task.sleep(for: .seconds(seconds))
+            let from = offset(of: r0.1, at: r0.0)
+            let by = MosaicPlanner.axes(for: across, altitudeDeg: Self.moonAxes(at: clock(), settings.site).alt)
+            let to = FollowState.Offset(az: from.az + by.azDeg, alt: from.alt + by.altDeg)
+            _ = try await gotoAim { t in
+                let m = self.modelMoon(at: t)
+                return (Ephemeris.normalize(m.az + to.az), m.alt + to.alt)
+            }
             try trackMoon()
-            try await Task.sleep(for: .milliseconds(600))
-            let r1 = try await reading()
-            let f1 = try await grabFrame()
-            keep([("\(stamp)-o\(attempt)-nudge-0", f0), ("\(stamp)-o\(attempt)-nudge-1", f1)], in: "orient")
-            // The nudge as commanded, not as the encoders saw it: they sit on
-            // the motors, and the hand controller's anti-backlash turns them
-            // extra when an axis reverses (2026-11-20, first night: encoders
-            // 152″, image 40″, commanded 36″; Orient Camera failed 3 times).
-            let encoders = skyChange(from: r0, to: (clock().addingTimeInterval(f1.time.timeIntervalSinceNow), r1.1))
-            let nSky = across
-            let expected = hypot(nSky.x, nSky.y) / scale
-            let rawShift = Registration.shift(from: f0, to: f1, minShift: max(6, 0.25 * expected))
-            // Less the hold's drift over the same time (the slide, and the
-            // mount's own small error).
-            let nudgeSeconds = f1.time.timeIntervalSince(f0.time)
+            // The tube's ringing after the goto (see `back`).
+            try await Task.sleep(for: .milliseconds(max(1000, Int(settings.settleSeconds * 2000))))
+            let after = try await frames()
+            keep([("\(stamp)-o\(attempt)-nudge-0", before[0].0), ("\(stamp)-o\(attempt)-nudge-1", after[0].0)], in: "orient")
+            // Each pair less the hold's drift over the time between: the
+            // image's (v) from the shift, the encoders' (u) from the move.
+            // With the slide s = u − M⁻¹v, the shift is M·(move − s·t), so
+            // shift − v·t = M·(move − u·t). Summed over the pairs that match.
+            var nSkySum = SkyOffset(x: 0, y: 0)
+            var shiftSum = PixelOffset(x: 0, y: 0)
+            var encoders = SkyOffset(x: 0, y: 0)
+            var peaks: [Double] = []
+            var matched = 0
+            for (b0, a1) in zip(before, after) {
+                let e = skyChange(from: b0.1, to: a1.1)
+                let dt = a1.0.time.timeIntervalSince(b0.0.time)
+                let sky = SkyOffset(x: e.x - hold.u.x * dt, y: e.y - hold.u.y * dt)
+                let r = Registration.shift(from: b0.0, to: a1.0, minShift: max(6, 0.25 * hypot(sky.x, sky.y) / scale))
+                peaks.append(r.peak)
+                guard r.peak > 0.05 else { continue }
+                nSkySum = SkyOffset(x: nSkySum.x + sky.x, y: nSkySum.y + sky.y)
+                shiftSum = PixelOffset(x: shiftSum.x + r.dx - hold.v.x * dt, y: shiftSum.y + r.dy - hold.v.y * dt)
+                encoders = SkyOffset(x: encoders.x + e.x, y: encoders.y + e.y)
+                matched += 1
+            }
+            let k = Double(max(matched, 1))
+            let nSky = SkyOffset(x: nSkySum.x / k, y: nSkySum.y / k)
+            encoders = SkyOffset(x: encoders.x / k, y: encoders.y / k)
             let shift = (
-                dx: rawShift.dx - hold.v.x * nudgeSeconds, dy: rawShift.dy - hold.v.y * nudgeSeconds,
-                peak: rawShift.peak
+                dx: shiftSum.x / k, dy: shiftSum.y / k,
+                peak: matched * 2 > before.count ? peaks.sorted()[peaks.count / 2] : 0
             )
             // 4. Back again.
             onEvent(.detail("Back again"))
             try await back(to: spot)
             onEvent(.detail(nil))
 
+            // Mirrored or direct by direction: the drift's map that puts the
+            // goto's shift the way it went.
+            func angle(_ m: CameraCalibration) -> Double {
+                let q = m.image(for: nSky)
+                let d = atan2(shift.dy, shift.dx) - atan2(q.y, q.x)
+                return abs(atan2(sin(d), cos(d))) * 180 / .pi
+            }
             func error(_ m: CameraCalibration) -> Double {
                 let q = m.image(for: nSky)
                 return hypot(q.x - shift.dx, q.y - shift.dy) / max(1, hypot(q.x, q.y))
             }
             let (eD, eM) = (error(direct), error(mirrored))
+            let (aD, aM) = (angle(direct), angle(mirrored))
+            let bestAngle = min(aD, aM)
+            let drifts = aM < aD ? mirrored : direct
+            // The map itself from the goto alone, mirrored as the drift's
+            // (by its determinant, like `direct` and `mirrored`): its scale
+            // and turn.
+            let shiftPx = PixelOffset(x: shift.dx, y: shift.dy)
+            let m = [false, true].map { similarity(nSky, shiftPx, mirrored: $0) }
+                .first { $0.mirrored == drifts.mirrored } ?? drifts
+            let turnDiff = wrap180(m.rotationDeg - drifts.rotationDeg)
+            let ratio = scale / m.arcsecPerPixel
             why = String(
-                format: "drift %d steps, %.0f″ → %.0f px (%.3f″/px); nudge (%.0f″, %.0f″) → (%.0f, %.0f) px, match %.2f; off by %.0f%% direct, %.0f%% mirrored",
-                used, n, hypot(dPx.x, dPx.y), scale, nSky.x, nSky.y, shift.dx, shift.dy, shift.peak, eD * 100, eM * 100)
+                format: "drift %d steps, %.0f″ → %.0f px (%.4f″/px, turned %.1f°); goto (%.0f″, %.0f″) → (%.0f, %.0f) px, match %.2f (%.4f″/px, turned %.1f°); angle %.0f° direct, %.0f° mirrored",
+                used, n, hypot(dPx.x, dPx.y), scale, drifts.rotationDeg, nSky.x, nSky.y, shift.dx, shift.dy, shift.peak,
+                m.arcsecPerPixel, m.rotationDeg, aD, aM)
             why += String(
                 format: "; %.4f″/px before the hold's correction (%.2f, %.2f) px/s ± %.2f, %d frames", hypot(dSky.x, dSky.y) / hypot(rawPx.x, rawPx.y),
                 hold.v.x, hold.v.y, hold.sigma, hold.frames)
@@ -298,29 +367,23 @@ extension MosaicSession {
                 "orient",
                 [
                     "time": stamp, "attempt": attempt, "drift": records, "scale": scale,
-                    "nudge": ["sky": [nSky.x, nSky.y], "encoders": [encoders.x, encoders.y], "shift": [shift.dx, shift.dy, shift.peak]],
+                    "nudge": [
+                        "sky": [nSky.x, nSky.y], "encoders": [encoders.x, encoders.y],
+                        "shift": [shift.dx, shift.dy, shift.peak], "arcsecPerPixel": m.arcsecPerPixel,
+                        "rotationDeg": m.rotationDeg,
+                    ],
+                    "driftRotationDeg": drifts.rotationDeg,
                     "errorDirect": eD, "errorMirrored": eM, "guessArcsecPerPixel": guess,
                 ])
-            // Decided by direction: the nudge's size on the sky is less sure
-            // than its way (2026-11-20, first night: the image moved 1.75×
-            // the commanded 36″, likely the altitude axis reversing and the
-            // hand controller's anti-backlash adding a kick, so the size test
-            // failed all three times though the mirrored way matched).
-            func angle(_ m: CameraCalibration) -> Double {
-                let q = m.image(for: nSky)
-                let d = atan2(shift.dy, shift.dx) - atan2(q.y, q.x)
-                return abs(atan2(sin(d), cos(d))) * 180 / .pi
-            }
-            let (aD, aM) = (angle(direct), angle(mirrored))
-            let predicted = hypot(nSky.x, nSky.y) / scale
-            let ratio = hypot(shift.dx, shift.dy) / max(1, predicted)
-            why += String(format: "; angle %.0f° direct, %.0f° mirrored, size ×%.2f", aD, aM, ratio)
-            let bestAngle = min(aD, aM)
-            guard shift.peak > 0.05, bestAngle <= 35, max(aD, aM) >= bestAngle + 60, (0.4...2.5).contains(ratio) else {
+            // The goto's against the drift's: the drift is a few % off at
+            // worst, and its way within a few degrees; much more is a shift
+            // that matched the wrong thing.
+            guard shift.peak > 0.05, bestAngle <= 35, max(aD, aM) >= bestAngle + 60, (0.85...1.18).contains(ratio),
+                abs(turnDiff) <= 10
+            else {
                 onEvent(.message("Orient camera attempt \(attempt) of 3 didn't settle (\(why)); trying again."))
                 continue
             }
-            let m = aD <= aM ? direct : mirrored
             calibration = m
             // The slide, now the camera is known: u − M⁻¹·v.
             // Applied only when it's measured well: enough frames matched,
@@ -348,9 +411,9 @@ extension MosaicSession {
             onEvent(
                 .message(
                     String(
-                        format: "Camera oriented: %.3f″ per pixel (%+.0f%% against %.3f from the %.0f mm focal length), turned %.1f°, %@. (%@)",
+                        format: "Camera oriented: %.4f″ per pixel (%+.0f%% against %.3f from the %.0f mm focal length; the drift's %+.1f%%), turned %.1f° (the drift's %+.1f°), %@. (%@)",
                         m.arcsecPerPixel, (m.arcsecPerPixel / guess - 1) * 100, guess, settings.focalLengthMm,
-                        m.rotationDeg, m.mirrored ? "mirrored (a diagonal)" : "not mirrored", why)))
+                        (ratio - 1) * 100, m.rotationDeg, -turnDiff, m.mirrored ? "mirrored (a diagonal)" : "not mirrored", why)))
             if abs(m.arcsecPerPixel / guess - 1) > 0.25 {
                 onEvent(.message("The scale differs from the focal length's by more than 25%: a Barlow or reducer? If not, check the focal length in Settings."))
             }

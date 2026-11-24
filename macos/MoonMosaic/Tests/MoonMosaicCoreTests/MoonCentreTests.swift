@@ -185,3 +185,53 @@ func theLitShapeFitIgnoresTheGlow(e: Double) throws {
     #expect(hypot(fit.centre.x - truth.x, fit.centre.y - truth.y) < 25, "e \(e): found \(fit.centre)")
     #expect(fit.agreement > 0.9, "e \(e): \(fit.agreement)")
 }
+
+/// Go to Top and Go to Bottom find their limbs' sharp edges where the
+/// model puts them, and together the Moon's diameter (a nearly full Moon on
+/// the simulated mount, Here at its centre).
+@Test(.timeLimit(.minutes(10)))
+func topAndBottomMeasureTheDiameter() async throws {
+    let site = Site(latitudeDeg: 40, longitudeDeg: -100)
+    let epoch = try moonUp(over: site)
+    let started = Date()
+    let clock: @Sendable () -> Date = {
+        epoch.addingTimeInterval(Date().timeIntervalSince(started))
+    }
+    let mount = try MountSession(
+        port: "simulate",
+        safety: ["max_goto_deg": 1.0, "min_altitude_deg": -90.0, "max_altitude_deg": 90.0])
+    let radius = Ephemeris.moon(at: epoch, from: site).diameterDeg * 1800
+    let camera = FakeCamera(
+        width: 640, height: 360, scale: 1.0, rotationDeg: 25, moonRadiusArcsec: radius)
+    camera.elongationDeg = 170
+    camera.sunDirectionDeg = 200
+    var settings = MosaicSettings(site: site)
+    settings.settleSeconds = 0.2
+    settings.focalLengthMm = 600
+    let session = MosaicSession(
+        mount: mount, camera: camera, settings: settings, clock: clock,
+        onEvent: { if case .message(let m) = $0 { print("EVENT \(m)") } })
+    let firstHere = Box<Here?>(nil)
+    camera.provider = { [weak session] in
+        guard let session, let here = firstHere.value,
+            let p = try? session.mount.status().positionsDeg
+        else { return (0, 0) }
+        let m = session.relativeMove(
+            from: (here.time, [here.azimuthDeg, here.altitudeDeg]), to: (clock(), p))
+        return (m.x, m.y)
+    }
+    for _ in 0..<50 where try mount.status().positionsDeg == nil {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    try await Task.sleep(for: .milliseconds(600))
+    try await session.markHere()
+    firstHere.value = session.here
+    try await session.calibrate()
+    try await session.goTo(.top)
+    try await session.goTo(.bottom)
+    try? mount.stopTracking()
+    let top = try #require(session.edgeLimbs[.top])
+    let bottom = try #require(session.edgeLimbs[.bottom])
+    #expect(abs(top.distance - radius) < 10, "top \(top.distance), radius \(radius)")
+    #expect(abs(bottom.distance - radius) < 10, "bottom \(bottom.distance), radius \(radius)")
+}
