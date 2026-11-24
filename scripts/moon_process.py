@@ -15,7 +15,9 @@
    cpfind finds control points only between tiles that overlap there, and
    autooptimiser refines positions only. The mosaic is in the camera's
    orientation and scale, centred on the Moon.
-3. Write <session>/mosaic.tif, 16 bits per channel. Work files go in
+3. Balance a colour camera's channels (its raw green runs strong), so the
+   lit Moon comes out grey.
+4. Write <session>/mosaic.tif, 16 bits per channel. Work files go in
    <session>/processing/; stacked tiles there are reused on a second run.
 
 Reads session.ndjson (written by the app): the last plan line, and for each
@@ -265,6 +267,30 @@ def stitch(
     return kept, reset
 
 
+def balance_colour(path: Path) -> tuple[float, float, float] | None:
+    """Scales a colour mosaic's channels so the lit Moon's medians match (the
+    Moon is near enough grey; a colour sensor's raw green runs strong), then
+    all three together so the brightest (99.99th percentile) stays below full
+    scale. Returns the gains, or None for a mono mosaic."""
+    img = tifffile.imread(path)
+    if img.ndim != 3 or img.shape[2] < 3:
+        return None
+    rgb = img[..., :3].astype(np.float32)
+    covered = img[..., 3] > 0 if img.shape[2] > 3 else np.ones(img.shape[:2], bool)
+    lum = rgb.mean(axis=2)
+    lit = covered & (lum > 0.1 * np.percentile(lum[covered], 99.9))
+    medians = np.array([np.median(rgb[..., c][lit]) for c in range(3)])
+    gains = medians.max() / np.maximum(medians, 1.0)
+    top = max(np.percentile(rgb[..., c][covered], 99.99) * gains[c] for c in range(3))
+    gains *= min(1.0, 65535 * 0.98 / top)
+    img[..., :3] = np.clip(rgb * gains, 0, 65535).astype(np.uint16)
+    extras = ["unassalpha"] * (img.shape[2] - 3)
+    tifffile.imwrite(
+        path, img, photometric="rgb", extrasamples=extras or None, compression="lzw"
+    )
+    return tuple(float(g) for g in gains)
+
+
 def pad_to_frame(paths: list[Path], height: int, width: int) -> None:
     """Puts each stacked tile smaller than the frame (PSS trims each to what
     all its frames share) in the middle of a frame-sized canvas, the border
@@ -381,6 +407,9 @@ def main() -> None:
         detail = (e.stderr or b"").decode(errors="replace").strip().splitlines()[-3:]
         sys.exit(f"{tool} failed: " + " / ".join(detail))
     print(f"  {kept} control points between overlapping tiles.")
+    gains = balance_colour(mosaic)
+    if gains:
+        print("  Colour balanced: red ×{:.2f}, green ×{:.2f}, blue ×{:.2f}.".format(*gains))
     if reset:
         ids = ", ".join(str(i) for i in sorted(reset))
         print(f"  Placed from the log alone (no reliable match): tiles {ids}.")

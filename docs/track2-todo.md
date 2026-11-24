@@ -133,6 +133,14 @@ operator-present, under the minimal motion profile.
 
 11. **Pure-alt-or-az move planning (analysis).** Plan so each step is a single-axis
     move where possible — roughly halves the chance of a wrong-motor move.
+12. **Stitch without Hugin (toward stitching in the app).** Hugin 2019.2 from
+    Homebrew is Intel-only and runs under Rosetta (macOS warns about
+    PTBatcherGUI, which holds `nona` and `enblend`). Interim fix if needed: a native
+    build from the third-party tap `danwald/homebrew-hugin`, pointed at with
+    `--hugin DIR`. Longer term: place tiles from the session log, refine by
+    overlap-strip correlation, feather the seams (the 2026-11-18 recovery method),
+    in Python first, then in Swift inside the app. Score each against a scene
+    image (a simulated run of a scene gives the truth to compare with).
 
 See also: build spec `docs/plan.md`; recovery scripts archived in the session's
 `processing/scripts/`.
