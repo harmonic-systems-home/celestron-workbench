@@ -546,6 +546,11 @@ final class AppModel {
         session.diagnostics = setup
         session.sun.overrideDeg = sunOverrideDeg
         setupFolder = setup
+        // A new connection ends the last run: its log and record stay its
+        // own (2026-11-25: the next setup's lines went into 20-11's log, and
+        // its record was overwritten with the new camera's).
+        runFolder = nil
+        say(RunRecord.versionLine)
         let simCam = camera.camera as? SimCamera
         runRecord = RunRecord(
             build: RunRecord.buildDate, started: Date(), updated: Date(),
@@ -1397,6 +1402,7 @@ final class AppModel {
             sync()
             flowDone.insert(.plan)
             say("Saving to \(runFolder!.path)")
+            say(RunRecord.versionLine)
             let need = Int64(session.plan?.tiles.count ?? 0) * bytesPerTile()
             if let free = freeBytes(at: runFolder!) {
                 say(

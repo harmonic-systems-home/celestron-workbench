@@ -130,6 +130,12 @@ operator-present, under the minimal motion profile.
     metadata.json/.toml, aim-points.png, final-annotated.png; `captures/` and
     `processing/` below. Keep real session data in the private data folder, never
     the public repo.
+    **Done 2026-11-26** as `scripts/moon_finish.py` (run by `moon_process.py`): the
+    folders are named by local time to the minute, " (no capture)" when there are no
+    tiles; at the top `Moon_<run>.tif` and `.jpg`, `report.pdf` in the 2026-11-17
+    layout and any DWARF comparison shots; `captures/` and `processing/` below. A run
+    log (`Run log.json`, rendered to `.md` and `.pdf`) in the data folder keeps each
+    run's version, Moon, conditions and issues, with the commit that fixed each.
 
 11. **Pure-alt-or-az move planning (analysis).** Plan so each step is a single-axis
     move where possible — roughly halves the chance of a wrong-motor move.

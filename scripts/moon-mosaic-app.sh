@@ -18,6 +18,14 @@ build=(swift build --package-path "$pkg" -c release --arch arm64 --arch x86_64)
 "${build[@]}" --product MoonMosaic
 bin="$("${build[@]}" --show-bin-path)/MoonMosaic"
 
+# The commit it was built from, "-modified" when the app's sources had
+# uncommitted changes: run records and logs name it, so a run's issues can
+# be matched to the version that fixed them.
+commit="$(git -C "$root" rev-parse --short HEAD)"
+if ! git -C "$root" diff --quiet HEAD -- macos/MoonMosaic/Sources macos/MoonMosaic/Package.swift rust; then
+  commit="$commit-modified"
+fi
+
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp "$bin" "$app/Contents/MacOS/MoonMosaic"
@@ -34,6 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>$commit</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

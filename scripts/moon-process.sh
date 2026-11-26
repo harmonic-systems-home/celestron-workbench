@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stacks and stitches a Moon mosaic session into <session>/mosaic.tif
+# Stacks and stitches a Moon mosaic session into <session>/Moon_<session>.tif (then moon_finish.py: captures/, JPEG, report.pdf, run log)
 # (ADR 0019, step 6): Planetary System Stacker per tile, then Hugin seeded
 # from the session log. Run on the desktop Mac.
 #   scripts/moon-process.sh <session folder> [--quick] [--pss PATH] [--hugin DIR]

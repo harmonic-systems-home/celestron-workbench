@@ -27,7 +27,8 @@ check
 
 if [ "${1:-}" = "--pss" ]; then
   echo "== Planetary System Stacker"
-  rm -rf "$work/session/processing" "$work/session/mosaic.tif"
+  rm -rf "$work/session/processing" "$work/session"/Moon_*.tif "$work/session"/Moon_*.jpg "$work/session/report.pdf"
+  mv "$work/session/captures/"* "$work/session/" 2>/dev/null || true
   "$root/scripts/moon-process.sh" "$work/session"
   check
 fi

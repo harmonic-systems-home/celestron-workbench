@@ -215,7 +215,7 @@ The camera is driven through ZWO's ASICamera2 library, loaded at run time. ASISt
 ### Processing a session
 
 ```sh
-scripts/moon-process.sh <session folder>          # PSS, then Hugin: <session>/mosaic.tif
+scripts/moon-process.sh <session folder>          # PSS, then Hugin: <session>/Moon_<session>.tif, .jpg, report.pdf
 scripts/moon-process.sh <session folder> --quick  # without PSS
 scripts/moon-process-test.sh [--pss]              # on a synthetic session, scored against its truth
 ```

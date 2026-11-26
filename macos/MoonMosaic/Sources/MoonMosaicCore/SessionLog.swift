@@ -80,6 +80,9 @@ public final class SessionLog {
         /// video, from the encoders and the Moon's motion, in the camera's
         /// pixels from the Moon's centre.
         let measured: XY?
+        /// The camera's exposure and gain for the video (for the report).
+        var exposureUs: Int? = nil
+        var gain: Int? = nil
     }
 
     public func plan(
@@ -106,13 +109,13 @@ public final class SessionLog {
 
     public func done(
         _ id: Int, file: String, frames: Int, sharpness: Double, start: Date, end: Date,
-        positionDeg: [Double]?, measured: PixelOffset?
+        positionDeg: [Double]?, measured: PixelOffset?, exposureUs: Int? = nil, gain: Int? = nil
     ) throws {
         try append(
             TileRecord(
                 id: id, state: "done", file: file, frames: frames, sharpness: sharpness,
                 reason: nil, start: start, end: end, positionDeg: positionDeg,
-                measured: measured.map { XY(x: $0.x, y: $0.y) }))
+                measured: measured.map { XY(x: $0.x, y: $0.y) }, exposureUs: exposureUs, gain: gain))
     }
 
     public func failed(_ id: Int, reason: String) throws {

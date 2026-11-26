@@ -1,0 +1,748 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy>=1.26", "tifffile>=2024.1", "imagecodecs>=2024.1", "pillow>=10",
+#                 "matplotlib>=3.8", "astropy>=6.0"]
+# ///
+"""Finishes Moon Mosaic run folders: the layout, a JPEG, a report and the run log.
+
+    moon_finish.py <run folder or data folder>... [--no-log]
+
+A data folder means every run folder in it (named by local time, as
+2026-11-25_20-41). For each run:
+
+1. A run with no tiles is renamed "<name> (no capture)" and left at that.
+2. The capture (tile SERs, session.ndjson, log.txt, run-record.json) moves
+   into captures/; processing/ keeps the stitch's work files. At the top:
+   Moon_<name>.tif (from moon_process.py), Moon_<name>.jpg and report.pdf.
+3. report.pdf: what was captured (version, camera, exposure, the Moon's
+   phase and height, the plan and which tiles came), how the stitch went
+   (processing/stitch.json and placement.csv), and the run log's
+   conditions and issues for the run.
+4. The run log, "Run log.json" in the data folder, gets this run's facts.
+   What a person adds there (conditions, issues and the version that fixed
+   them) is kept; "Run log.md" and "Run log.pdf" are made from it.
+
+The site comes from config/site.local.toml (git-ignored) and is used only to
+work out the Moon's height; it is never written out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RUN = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d-\d\d(?:-\d\d)?)(-simulated)?( \(no capture\))?$")
+CAPTURE_FILES = ("session.ndjson", "log.txt", "run-record.json")
+NO_CAPTURE = " (no capture)"
+
+
+def utc(s: str) -> dt.datetime:
+    """A time from the app's records (UTC, with or without a Z)."""
+    s = s.rstrip("Z")
+    return dt.datetime.fromisoformat(s).replace(tzinfo=dt.timezone.utc)
+
+
+def local(t: dt.datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    return t.astimezone().strftime(fmt) if t else "?"
+
+
+# ---- reading a run ----------------------------------------------------------
+
+
+def read_run(folder: Path) -> dict:
+    """The facts of a run from its capture files."""
+    raw = folder / "captures" if (folder / "captures").is_dir() else folder
+    run: dict = {"folder": folder.name, "simulated": "-simulated" in folder.name}
+    plan, tiles = None, {}
+    if (raw / "session.ndjson").exists():
+        for line in open(raw / "session.ndjson"):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("type") == "plan":
+                plan, tiles = r, {}
+            elif r.get("type") == "tile":
+                if r["id"] in tiles and r.get("state") == "done":
+                    run.setdefault("_redone", set()).add(r["id"])
+                tiles[r["id"]] = r
+    done = [t for t in tiles.values() if t.get("state") == "done"]
+    run["tiles_captured"] = len(done)
+    run["sers"] = len(list(raw.glob("tile-*.ser")))
+    if plan:
+        run["tiles_planned"] = len(plan["tiles"])
+        run["camera"] = plan.get("camera")
+        run["arcsec_per_pixel"] = plan["calibration"]["arcsecPerPixel"]
+        run["frame"] = [plan["frameWidth"], plan["frameHeight"]]
+        run["overlap"] = plan.get("overlap")
+        run["_plan"] = plan
+        run["_tiles"] = tiles
+    if done:
+        run["first_tile"] = min(utc(t["start"]) for t in done)
+        run["last_tile"] = max(utc(t["end"]) for t in done if t.get("end"))
+        frames = sorted(t.get("frames", 0) for t in done)
+        run["frames_per_tile"] = frames[len(frames) // 2]
+        secs = sorted((utc(t["end"]) - utc(t["start"])).total_seconds() for t in done if t.get("end"))
+        if secs:
+            run["seconds_per_tile"] = secs[len(secs) // 2]
+            run["fps"] = run["frames_per_tile"] / max(run["seconds_per_tile"], 1e-3)
+        run["failed"] = sorted(i for i, t in tiles.items() if t.get("state") == "failed")
+        # The connection it came from: the newest setup folder before it.
+        first = run["first_tile"].astimezone().strftime("%Y-%m-%d_%H-%M")
+        setups = sorted(p.name for p in folder.parent.glob("setup-*") if p.name[6:22] <= first)
+        if setups:
+            st = dt.datetime.strptime(setups[-1][6:22], "%Y-%m-%d_%H-%M").astimezone()
+            run["connected"] = st
+    rec = {}
+    if (raw / "run-record.json").exists():
+        rec = json.loads((raw / "run-record.json").read_text())
+        run["camera_record"] = rec.get("camera")
+        run["mount"] = rec.get("mount")
+        run["simulated"] = run["simulated"] or bool(rec.get("simulated"))
+    run["version"], run["version_estimated"] = version(rec, raw)
+    with_exp = [t for t in done if t.get("exposureUs")]
+    if with_exp:  # the tile records say, since 2026-11-26
+        run["exposure_ms"], run["gain"] = with_exp[0]["exposureUs"] / 1000, with_exp[0]["gain"]
+    elif done:
+        run.update(exposure_from_logs(folder.parent, run["first_tile"]))
+    if (raw / "log.txt").exists():
+        log = (raw / "log.txt").read_text(errors="replace").splitlines()
+        run["_log"] = log
+        times = [l[:8] for l in log if re.match(r"\d\d:\d\d:\d\d  ", l)]
+        day = folder.name[:10]
+        if times:
+            run["log_start"], run["log_end"] = f"{day} {times[0][:5]}", f"{day} {times[-1][:5]}"
+        warn = [l for l in log if re.search(r"warn|fail|error|couldn|can't|stopped|lost|missed", l, re.I)]
+        run["_warnings"] = warn
+    return run
+
+
+def exposure_from_logs(data: Path, first: dt.datetime) -> dict:
+    """The last Auto-set before the first tile, from the app's launch logs
+    (a run's own log can start after it)."""
+    day = first.astimezone()
+    best = None
+    for f in sorted((data / "logs").glob(f"{day:%Y-%m-%d}_*.txt")):
+        for line in f.read_text(errors="replace").splitlines():
+            m = re.match(r"(\d\d:\d\d:\d\d)  Auto-set: ([\d.]+) ms at gain (\d+)", line)
+            if m and m[1] <= f"{day:%H:%M:%S}":
+                best = {"exposure_ms": float(m[2]), "gain": int(m[3])}
+    return best or {}
+
+
+def version(rec: dict, raw: Path) -> tuple[str, bool]:
+    """The commit the app was built from: the run record says since
+    2026-11-26; before that, the newest app commit before its build date."""
+    if rec.get("version"):
+        return rec["version"], False
+    when = rec.get("build")
+    estimated = False
+    if not when:
+        # No record: the commit before the log's first line, a guess.
+        stamp = raw.parent.name if raw.name == "captures" else raw.name
+        m = RUN.match(stamp)
+        if not m:
+            return "?", True
+        when = dt.datetime.strptime(m[1][:16], "%Y-%m-%d_%H-%M").astimezone().isoformat()
+        estimated = True
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "log", "-1", f"--before={when}", "--format=%h", "--",
+         "macos/MoonMosaic"], capture_output=True, text=True).stdout.strip()
+    return out or "?", estimated
+
+
+def commit_line(h: str) -> str:
+    h = h.removesuffix("-modified")
+    return subprocess.run(
+        ["git", "-C", str(REPO), "log", "-1", "--format=%h %ad %s", "--date=format-local:%Y-%m-%d %H:%M", h],
+        capture_output=True, text=True).stdout.strip()
+
+
+def moon(t: dt.datetime) -> dict | None:
+    """The Moon's height, phase and lit share at the site at t."""
+    site = REPO / "config" / "site.local.toml"
+    if not site.exists():
+        return None
+    s = tomllib.loads(site.read_text())
+    import warnings
+
+    from astropy import units as u
+    from astropy.coordinates import AltAz, EarthLocation, get_body, get_sun
+    from astropy.time import Time
+    from astropy.utils import iers
+
+    iers.conf.auto_download = False
+    warnings.filterwarnings("ignore")
+    loc = EarthLocation(lat=s["latitude"] * u.deg, lon=s["longitude"] * u.deg)
+    tt = Time(t)
+    m, sun = get_body("moon", tt, loc), get_sun(tt)
+    aa = m.transform_to(AltAz(obstime=tt, location=loc))
+    alt = aa.alt.deg
+    elong = sun.separation(m).rad
+    phase_angle = math.atan2(sun.distance.au * math.sin(elong), m.distance.au - sun.distance.au * math.cos(elong))
+    lit = (1 + math.cos(phase_angle)) / 2
+    # Waxing while the Moon is east of the Sun.
+    waxing = ((m.ra.deg - sun.ra.deg) % 360) < 180
+    if lit > 0.97:
+        name = "full"
+    elif lit < 0.03:
+        name = "new"
+    elif abs(lit - 0.5) < 0.04:
+        name = "first quarter" if waxing else "last quarter"
+    else:
+        name = ("waxing " if waxing else "waning ") + ("gibbous" if lit > 0.5 else "crescent")
+    age = ((t - dt.datetime(2000, 1, 6, 18, 14, tzinfo=dt.timezone.utc)).total_seconds() / 86400) % 29.530589
+    return {"altitude_deg": round(alt, 1), "azimuth_deg": round(aa.az.deg, 1), "lit_percent": round(lit * 100),
+            "phase": name, "age_days": round(age, 1), "diameter_deg": round(2 * math.degrees(math.asin(1737.4 / m.distance.km)), 4)}
+
+
+# ---- the folder ---------------------------------------------------------------
+
+
+def base_name(folder: Path) -> str:
+    return folder.name.removesuffix(NO_CAPTURE)
+
+
+def tidy(folder: Path) -> Path:
+    """Captures into captures/; a run with no tiles renamed. Returns the folder."""
+    top_sers = list(folder.glob("tile-*.ser"))
+    cap = folder / "captures"
+    has_tiles = top_sers or (cap.is_dir() and any(cap.glob("tile-*.ser")))
+    if not has_tiles:
+        if not folder.name.endswith(NO_CAPTURE):
+            new = folder.with_name(folder.name + NO_CAPTURE)
+            if not new.exists():
+                folder.rename(new)
+                print(f"{folder.name}: no tiles; renamed \"{new.name}\".")
+                return new
+        return folder
+    moving = top_sers + [folder / f for f in CAPTURE_FILES if (folder / f).exists()]
+    if moving:
+        cap.mkdir(exist_ok=True)
+        for f in moving:
+            dest = cap / f.name
+            if dest.exists() and dest.stat().st_size == f.stat().st_size and f.suffix == ".ser":
+                f.unlink()  # copied in again from the laptop
+            else:
+                f.replace(dest)
+        print(f"{folder.name}: {len(moving)} capture files moved into captures/.")
+    old = folder / "mosaic.tif"
+    final = folder / f"Moon_{base_name(folder)}.tif"
+    if old.exists() and not final.exists():
+        old.rename(final)
+    return folder
+
+
+def make_jpeg(folder: Path) -> Path | None:
+    """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): flattened onto
+    black, 8 bits. No Orientation tag (2026-11-18: one made viewers turn it)."""
+    src = folder / f"Moon_{base_name(folder)}.tif"
+    if not src.exists():
+        pngs = sorted(folder.glob("Moon_*.png"), key=lambda p: p.stat().st_mtime)
+        if not pngs:
+            return None
+        src = pngs[-1]
+    out = src.with_suffix(".jpg")
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    import numpy as np
+    from PIL import Image
+
+    if src.suffix == ".tif":
+        import tifffile
+
+        a = tifffile.imread(src).astype(np.float32)
+        top = 65535.0 if a.max() > 255 else 255.0
+        rgb = a[..., :3] if a.ndim == 3 else np.repeat(a[..., None], 3, -1)
+        if a.ndim == 3 and a.shape[-1] == 4:
+            rgb = rgb * (a[..., 3:4] / top)
+        img = Image.fromarray((rgb / top * 255).clip(0, 255).astype(np.uint8))
+    else:
+        img = Image.open(src).convert("RGB")
+    img.save(out, quality=92)
+    print(f"{folder.name}: wrote {out.name}.")
+    return out
+
+
+# ---- the report -----------------------------------------------------------
+# The layout of the 2026-11-17 report (processing/scripts/build_report.py
+# there): sections of label / value lines, a small picture and the plan on top.
+
+XL, XV = 0.07, 0.34
+BLUE = "#1a3c6e"
+
+
+def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, jpeg: Path | None) -> None:
+    """report.pdf: the session, the Moon, the camera, the mosaic, the stitch,
+    the image's exposure, and the run log's conditions and issues."""
+    out = folder / "report.pdf"
+    marker = folder / "processing" / "report-by-moon-finish"
+    if out.exists() and not marker.exists():
+        return  # made by hand (2026-11-17); left alone
+    import textwrap
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    stitch = {}
+    sj = folder / "processing" / "stitch.json"
+    if sj.exists():
+        stitch = json.loads(sj.read_text())
+    offs = {}
+    pc = folder / "processing" / "placement.csv"
+    if pc.exists():
+        for line in pc.read_text().splitlines()[1:]:
+            f = line.split(",")
+            offs[int(f[0])] = float(f[5])
+    m0, m1 = entry.get("moon_start"), entry.get("moon_end")
+    observer = subprocess.run(["git", "-C", str(REPO), "config", "user.name"],
+                              capture_output=True, text=True).stdout.strip()
+    site = REPO / "config" / "site.local.toml"
+    site_name = tomllib.loads(site.read_text()).get("name", "") if site.exists() else ""
+
+    def section(fig, y, title, lines):
+        fig.text(XL, y, title, fontsize=12, weight="bold", color=BLUE)
+        y -= 0.021
+        for a, b in lines:
+            for i, wl in enumerate(textwrap.wrap(str(b), 62) or [""]):
+                if a and i == 0:
+                    fig.text(XL + 0.02, y, a, fontsize=9.3, color="#555")
+                fig.text(XV, y, wl, fontsize=9.3, color="#000")
+                y -= 0.0172
+        return y - 0.009
+
+    def notes(fig, y, title, items):
+        fig.text(XL, y, title, fontsize=12, weight="bold", color=BLUE)
+        y -= 0.024
+        for n in items:
+            for i, wl in enumerate(textwrap.wrap(n, 100)):
+                fig.text(XL + 0.02, y, ("• " if i == 0 else "   ") + wl, fontsize=9, color="#444")
+                y -= 0.0165
+            y -= 0.007
+            if y < 0.07:
+                break
+        return y
+
+    def footer(fig):
+        proc = subprocess.run(["git", "-C", str(REPO), "log", "-1", "--format=%h", "--", "scripts/moon_process.py"],
+                              capture_output=True, text=True).stdout.strip()
+        fig.text(XL, 0.028, f"Moon Mosaic {run['version'].split()[0]}{' (estimated)' if run['version_estimated'] else ''}"
+                 f" · processing scripts {proc} · report made {dt.date.today()}", fontsize=7.5, color="#999")
+
+    def dur(a, b):
+        if not (a and b):
+            return "not recorded"
+        s = int((b - a).total_seconds())
+        return f"{s // 3600}h {s % 3600 // 60}m" if s >= 3600 else f"{s // 60}m {s % 60}s"
+
+    first, last = run.get("first_tile"), run.get("last_tile")
+    cam = run.get("camera") or "?"
+    plan = run.get("_plan")
+    with PdfPages(out) as pdf:
+        fig = plt.figure(figsize=(8.5, 11))
+        fig.text(XL, 0.955, "Moon Mosaic — Session Report", fontsize=20, weight="bold")
+        sub = [m0["phase"].title() if m0 else "", f"{local(first)} local" if first else run["folder"], observer]
+        if run.get("simulated"):
+            sub.insert(0, "SIMULATED")
+        fig.text(XL, 0.930, "  ·  ".join(x for x in sub if x), fontsize=11, color="#333")
+        if jpeg:
+            from PIL import Image
+
+            im = Image.open(jpeg)
+            im.thumbnail((900, 900))
+            ax = fig.add_axes([0.07, 0.69, 0.27, 0.21])
+            ax.imshow(im)
+            ax.axis("off")
+            ax.set_title("final mosaic", fontsize=8.5, color="#555")
+        dwarf = sorted(folder.glob("DWARF_*.jpg"))
+        if dwarf:
+            ax = fig.add_axes([0.365, 0.69, 0.27, 0.21])
+            ax.imshow(moon_crop(dwarf[0]))
+            ax.axis("off")
+            ax.set_title(f"DWARF 3 for comparison ({dwarf[0].stem[17:].replace('-', ':')})", fontsize=8.5, color="#555")
+        if plan:
+            ax = fig.add_axes([0.66, 0.69, 0.27, 0.21])
+            draw_plan(ax, plan, run, offs)
+            ax.set_title("the plan  (red: not captured; dot: off the log)", fontsize=7.5, color="#555")
+        y = 0.655
+        y = section(fig, y, "Session & Site", [
+            ("Local start", local(first, "%Y-%m-%d %H:%M:%S") if first else run.get("log_start", "?")),
+            ("UTC start", first.strftime("%Y-%m-%dT%H:%M:%SZ") if first else "?"),
+            ("Site", site_name or "not set"),
+            ("Connected to first tile", dur(run.get("connected"), first)),
+            ("Capture", dur(first, last) + (f"  ·  {len(run['_redone'])} tiles redone" if run.get("_redone") else "")),
+            ("Conditions", entry.get("conditions") or "not recorded"),
+        ])
+        if m0:
+            y = section(fig, y, "Target", [
+                ("Phase / illumination", f"{m0['phase'].title()}  ·  {m0['lit_percent']}%  (age {m0['age_days']} d)"),
+                ("Altitude / azimuth", f"{m0['altitude_deg']}°  /  {m0['azimuth_deg']}°"
+                 + (f"   →  {m1['altitude_deg']}° at the end" if m1 else "")),
+                ("Angular diameter", f"{m0['diameter_deg']}°" + (f"  (radius {plan['moonRadiusPixels']:.0f} px)" if plan else "")),
+            ])
+        exp = (f"{run['exposure_ms']:g} ms  /  {run['gain']}" if "exposure_ms" in run else "not recorded")
+        y = section(fig, y, "Camera & Capture", [
+            ("Camera", f"{cam}" + (f"  ·  {run['frame'][0]}×{run['frame'][1]}" if run.get("frame") else "")),
+            ("Filter", equipment.get(cam, {}).get("filter", "not recorded")),
+            ("Shutter / gain", exp),
+            ("Frame rate", f"{run['fps']:.1f} fps  ·  {run['frames_per_tile']} frames/tile  ·  {run['seconds_per_tile']:.1f} s/tile"
+             if run.get("fps") else "?"),
+            ("Moon Mosaic", (commit_line(run["version"]) or run["version"]) + (" (estimated)" if run["version_estimated"] else "")),
+        ])
+        if plan:
+            c = plan["calibration"]
+            y = section(fig, y, "Optics", [
+                ("Image scale", f"{c['arcsecPerPixel']:.4f} arcsec/px  (Orient Camera)"),
+                ("Field rotation", f"{c['rotationDeg']:.2f}°  ·  {'mirrored (a diagonal)' if c['a'] * c['d'] - c['b'] * c['c'] > 0 else 'direct'}"),
+            ])
+            y = section(fig, y, "Mosaic", [
+                ("Tiles", f"{plan and len(plan['tiles'])} planned · {run['tiles_captured']} captured"
+                 + (f" · {len(run['failed'])} failed ({', '.join(map(str, run['failed']))})" if run.get("failed") else "")),
+                ("Overlap", f"{plan['overlap']:.0%}"),
+                ("Outcome", entry.get("outcome") or "—"),
+            ])
+        footer(fig)
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        fig = plt.figure(figsize=(8.5, 11))
+        fig.text(XL, 0.955, "Moon Mosaic — Session Report  (continued)", fontsize=14, weight="bold")
+        y = 0.90
+        if stitch:
+            pl = [("Pipeline", f"1. Stack each tile: {stitch.get('stacker')}"
+                   + (f" (quick stack for {len(stitch['quick_stacked'])} with too little to align on)" if stitch.get("quick_stacked") else "")),
+                  ("", "2. Place tiles from the images (every overlapping pair)"),
+                  ("", "3. Stitch with Hugin (seeded from the log; nearest-feature seams)"),
+                  ("", "4. Balance colour; turn to the sky's view, altitude up")]
+            if "pairs_matched" in stitch:
+                pl.append(("Matches", f"{stitch['pairs_matched']} pairs, {stitch['pairs_agree']} agree; "
+                           f"{stitch['tiles_placed_by_images']} tiles placed by them"))
+            if "scale_across" in stitch:
+                pl.append(("Images vs log", f"×{stitch['scale_across']:.3f} across, ×{stitch['scale_up_down']:.3f} up and down, "
+                           f"turned {stitch['turn_deg']:+.2f}°"))
+                pl.append(("Log's tile positions", f"off by median {stitch['log_off_median_arcsec']}″, worst "
+                           f"{stitch['log_off_worst_arcsec']}″  ·  {stitch['tiles_over_60_arcsec']} over 60″"))
+            if stitch.get("control_points"):
+                pl.append(("Control points", str(stitch["control_points"])))
+            if stitch.get("colour_gains"):
+                pl.append(("Colour balance", "red ×{:.2f} · green ×{:.2f} · blue ×{:.2f}".format(*stitch["colour_gains"])))
+            if stitch.get("orientation"):
+                pl.append(("Orientation", stitch["orientation"]))
+            y = section(fig, y, "Processing", pl)
+        else:
+            y = section(fig, y, "Processing", [("Stitch", "not stitched")])
+        q = exposure_quality(folder)
+        if q:
+            y = section(fig, y, "Image & Exposure Quality", q)
+        if plan and run.get("first_tile"):
+            ax = fig.add_axes([XL + 0.02, y - 0.17, 0.5, 0.15])
+            done = sorted((t for t in run["_tiles"].values() if t.get("state") == "done"), key=lambda t: t["start"])
+            t0 = utc(done[0]["start"])
+            ax.plot([(utc(t["start"]) - t0).total_seconds() / 60 for t in done], range(1, len(done) + 1), "o-", ms=2.5, lw=1)
+            ax.set_xlabel("minutes from the first tile", fontsize=8)
+            ax.set_ylabel("tiles", fontsize=8)
+            ax.tick_params(labelsize=7)
+            ax.grid(alpha=0.3)
+            y -= 0.22
+        items = []
+        for i in entry.get("issues", []):
+            iss = issue(i, issues)
+            items.append(f"{iss['title']}  [{status_text(iss)}]")
+        if entry.get("notes"):
+            items.append(entry["notes"])
+        notes(fig, y, "Notes & Known Issues", items or ["None recorded yet: add them to the run log (Run log.json)."])
+        footer(fig)
+        pdf.savefig(fig)
+        plt.close(fig)
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text("report.pdf is remade by moon_finish.py\n")
+    print(f"{folder.name}: wrote report.pdf.")
+
+
+def moon_crop(path: Path):
+    """A comparison photo cut down to the Moon, square."""
+    import numpy as np
+    from PIL import Image
+
+    im = Image.open(path).convert("RGB")
+    a = np.asarray(im).mean(-1)
+    ys, xs = np.nonzero(a > 0.25 * np.percentile(a, 99.9))
+    if len(xs) < 100:
+        return im
+    cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
+    half = max(xs.max() - xs.min(), ys.max() - ys.min()) * 0.56
+    return im.crop((int(cx - half), int(cy - half), int(cx + half), int(cy + half)))
+
+
+def draw_plan(ax, plan: dict, run: dict, offs: dict) -> None:
+    from matplotlib.patches import Circle, Rectangle
+    import matplotlib.pyplot as plt
+
+    w, h = plan["frameWidth"], plan["frameHeight"]
+    ax.set_facecolor("black")
+    ax.add_patch(Circle((0, 0), plan["moonRadiusPixels"], fc="0.35", ec="0.6", lw=0.8))
+    cmap = plt.get_cmap("viridis")
+    for t in plan["tiles"]:
+        cx, cy = t["center"]["x"], t["center"]["y"]
+        got = run["_tiles"].get(t["id"], {}).get("state") == "done"
+        ax.add_patch(Rectangle((cx - w / 2, cy - h / 2), w, h, fill=False,
+                               ec="#f0a030" if got else "red", lw=0.6 if got else 1.4))
+        o = offs.get(t["id"])
+        if got and o is not None:
+            ax.add_patch(Circle((cx, cy), min(w, h) * 0.12, fc=cmap(min(o / 120, 1)), ec="none"))
+    r = plan["moonRadiusPixels"] + max(w, h)
+    ax.set_xlim(-r, r)
+    ax.set_ylim(r, -r)
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+
+def exposure_quality(folder: Path) -> list[tuple[str, str]]:
+    """The stacked tiles' brightest and clipped share, and the mosaic's size."""
+    import numpy as np
+    import tifffile
+
+    rows = []
+    tif = folder / f"Moon_{base_name(folder)}.tif"
+    if tif.exists():
+        with tifffile.TiffFile(tif) as t:
+            shp = t.pages[0].shape
+        rows.append(("Mosaic", f"{shp[1]}×{shp[0]} px"))
+    # The raw video, not the stacks (PSS stretches them): the middle frame
+    # of up to 12 tiles, from the SER (178-byte header, then the frames).
+    raw = folder / "captures" if (folder / "captures").is_dir() else folder
+    sers = sorted(raw.glob("tile-*.ser"))
+    if sers:
+        peak, clip, n = 0.0, 0, 0
+        for f in sers[:: max(1, len(sers) // 12)]:
+            with open(f, "rb") as fh:
+                hd = fh.read(178)
+                w, h, depth, count = (int.from_bytes(hd[k:k + 4], "little") for k in (26, 30, 34, 38))
+                size = w * h * (1 if depth <= 8 else 2)
+                fh.seek(178 + size * (count // 2))
+                a = np.frombuffer(fh.read(size), np.uint8 if depth <= 8 else np.uint16)
+            top = 255 if depth <= 8 else (1 << depth) - 1
+            v = a.astype(np.float32) / top
+            if v.size == 0:
+                continue
+            peak = max(peak, float(np.percentile(v, 99.99)))
+            clip += int((v >= 0.99).sum())
+            n += v.size
+        if n:
+            pct = 100 * clip / n
+            rows.append(("Peak / clipped", f"{peak * top:.0f} of {top} (99.99th percentile, raw frames)  ·  {pct:.3f}% clipped"))
+            rows.append(("Recommendation",
+                         "Highlights clip: lower the exposure or gain." if pct > 0.05 else
+                         "Headroom left: a little more exposure would lift the terminator's shadows." if peak < 0.8 else
+                         "Exposure is about right: bright, with almost nothing clipped."))
+    return rows
+
+
+def issue(i, issues: dict) -> dict:
+    """A run's issue: an id into the shared list, or written in place."""
+    if isinstance(i, str):
+        return {"title": i, **issues.get(i, {})}
+    return {"title": i.get("title") or i.get("issue", "?"), **i}
+
+
+def status_text(iss: dict) -> str:
+    if iss.get("status") == "fixed":
+        return f"fixed in {iss.get('fixed_in') or '?'}"
+    if iss.get("status") == "partly":
+        return f"partly fixed ({iss.get('fixed_in') or '?'}); {iss.get('notes', '')}".rstrip("; ")
+    return "open"
+
+
+# ---- the run log ----------------------------------------------------------
+
+
+def update_log(data: Path, run: dict, folder: Path) -> tuple[dict, dict]:
+    """Puts the run's facts in "Run log.json", keeping what a person wrote."""
+    path = data / "Run log.json"
+    log = json.loads(path.read_text()) if path.exists() else {"issues": {}, "runs": {}}
+    key = base_name(folder)
+    e = log["runs"].setdefault(key, {})
+    e["folder"] = folder.name
+    e["kind"] = ("simulated" if run.get("simulated") else "capture") if run.get("sers") else "no capture"
+    if not e.get("version") or e.get("version") == "?":  # a person's correction is kept
+        e["version"] = run["version"]
+        e["version_estimated"] = run["version_estimated"]
+    run["version"], run["version_estimated"] = e["version"], e.get("version_estimated", False)
+    for k in ("camera", "tiles_planned", "tiles_captured", "exposure_ms", "gain", "frames_per_tile"):
+        if run.get(k) is not None:
+            e[k] = run[k]
+    if run.get("first_tile"):
+        e["started"], e["ended"] = local(run["first_tile"]), local(run["last_tile"])
+        if not run.get("simulated"):
+            e["moon_start"], e["moon_end"] = moon(run["first_tile"]), moon(run["last_tile"])
+    elif run.get("log_start"):
+        e["started"], e["ended"] = run["log_start"], run["log_end"]
+    sj = folder / "processing" / "stitch.json"
+    if sj.exists():
+        e["stitch"] = json.loads(sj.read_text())
+    for k in ("conditions", "outcome"):
+        e.setdefault(k, "")
+    e.setdefault("issues", [])
+    path.write_text(json.dumps(log, indent=1, ensure_ascii=False) + "\n")
+    return e, log["issues"]
+
+
+def render_log(data: Path) -> None:
+    """Run log.md and Run log.pdf from Run log.json."""
+    path = data / "Run log.json"
+    if not path.exists():
+        return
+    log = json.loads(path.read_text())
+    issues, runs = log["issues"], log["runs"]
+    md = ["# Moon Mosaic run log", "",
+          f"Made {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} from Run log.json by scripts/moon_finish.py.", ""]
+    open_: dict[str, list] = {}
+    for k in sorted(runs):
+        for i in runs[k].get("issues", []):
+            v = issue(i, issues)
+            if v.get("status") != "fixed":
+                open_.setdefault(v["title"], [v, []])[1].append(k)
+    if open_:
+        md += ["## Open issues", ""]
+        for t, (v, seen) in open_.items():
+            md.append(f"- **{t}** ({status_text(v)}). Seen in {', '.join(seen)}.")
+        md.append("")
+    if log.get("equipment"):
+        md += ["## Equipment", ""] + [f"- **{k}:** " + ", ".join(f"{a} {b}" for a, b in v.items())
+                                      for k, v in log["equipment"].items()] + [""]
+    md += ["## Runs", "", "| Run | Version | Camera | Moon | Tiles | Outcome |", "|---|---|---|---|---|---|"]
+    for k in sorted(runs):
+        r = runs[k]
+        m = r.get("moon_start")
+        moon_s = f"{m['lit_percent']}% {m['phase']}, {m['altitude_deg']:.0f}° up" if m else ""
+        tiles = f"{r.get('tiles_captured', 0)}/{r['tiles_planned']}" if r.get("tiles_planned") else "—"
+        cam = (r.get("camera") or "").replace("ZWO ", "")
+        md.append(f"| {k}{' (sim)' if r.get('kind') == 'simulated' else ''} | {r.get('version', '?')}"
+                  f"{'*' if r.get('version_estimated') else ''} | {cam} | {moon_s} | {tiles} | {r.get('outcome') or r.get('kind', '')} |")
+    md += ["", "\\* version estimated from the time (the run kept no record of its build).", ""]
+    for k in sorted(runs):
+        r = runs[k]
+        md += [f"## {k}", ""]
+        line = [f"**{r.get('kind', '')}**"]
+        if r.get("started"):
+            line.append(f"{r['started']} – {r.get('ended', '')[11:]}")
+        md.append(", ".join(line) + ".")
+        md.append("")
+        cl = commit_line(r.get("version", "")) if r.get("version", "?") != "?" else ""
+        md.append(f"- **Moon Mosaic:** {cl or r.get('version', '?')}{' (estimated)' if r.get('version_estimated') else ''}")
+        if r.get("camera"):
+            exp = f", {r['exposure_ms']:g} ms at gain {r['gain']}" if "exposure_ms" in r else ""
+            md.append(f"- **Camera:** {r['camera']}{exp}")
+        if r.get("tiles_planned"):
+            md.append(f"- **Tiles:** {r.get('tiles_captured', 0)} of {r['tiles_planned']}")
+        m0, m1 = r.get("moon_start"), r.get("moon_end")
+        if m0:
+            md.append(f"- **Moon:** {m0['phase']}, {m0['lit_percent']}% lit, {m0['altitude_deg']:.0f}° up"
+                      + (f" to {m1['altitude_deg']:.0f}°" if m1 else ""))
+        md.append(f"- **Conditions:** {r.get('conditions') or 'not recorded'}")
+        s = r.get("stitch")
+        if s and "log_off_median_arcsec" in s:
+            md.append(f"- **Stitch:** images vs log ×{s['scale_across']:.3f} across, ×{s['scale_up_down']:.3f} up and down, "
+                      f"{s['turn_deg']:+.2f}°; log off by median {s['log_off_median_arcsec']}″, worst {s['log_off_worst_arcsec']}″")
+        if r.get("outcome"):
+            md.append(f"- **Outcome:** {r['outcome']}")
+        if r.get("issues"):
+            md.append("- **Issues:**")
+            for i in r["issues"]:
+                v = issue(i, issues)
+                ev = f" ({v['evidence']})" if v.get("evidence") else ""
+                md.append(f"    - {v['title']}{ev} — *{status_text(v)}*")
+        if r.get("version_note"):
+            md.append(f"- **Version note:** {r['version_note']}")
+        if r.get("notes"):
+            md.append(f"- **Notes:** {r['notes']}")
+        md.append("")
+    (data / "Run log.md").write_text("\n".join(md))
+    css = data / ".run-log.css"
+    css.write_text("body{font-family:-apple-system,Helvetica,sans-serif;font-size:10pt;line-height:1.35}"
+                   "table{border-collapse:collapse;font-size:8.5pt}td,th{border:1px solid #bbb;padding:2px 5px}"
+                   "h2{border-bottom:1px solid #ccc;margin-top:1.4em}@page{size:letter;margin:1.6cm}")
+    r = subprocess.run(["pandoc", str(data / "Run log.md"), "-t", "html", "-s", "--embed-resources",
+                        "--css", str(css), "--metadata", "pagetitle=Moon Mosaic run log"],
+                       capture_output=True, text=True)
+    css.unlink()
+    if r.returncode:
+        print(f"Run log.pdf not made: {r.stderr.strip()[-300:]}")
+        return
+    # Printed by Chrome, headless (it has the fonts; WeasyPrint's Pango
+    # isn't reachable from a uv Python).
+    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if not chrome.exists():
+        print("Run log.pdf not made: Google Chrome isn't installed (Run log.md is).")
+        return
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / "run-log.html"
+        page.write_text(r.stdout)
+        p = subprocess.run([str(chrome), "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+                            f"--user-data-dir={tmp}/profile", f"--print-to-pdf={data / 'Run log.pdf'}",
+                            page.as_uri()], capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        print(f"Run log.pdf not made: {p.stderr.strip()[-300:]}")
+
+
+# ---- main -------------------------------------------------------------------
+
+
+def finish(folder: Path, write_log: bool) -> None:
+    folder = tidy(folder)
+    run = read_run(folder)
+    data = folder.parent
+    entry, issues = (update_log(data, run, folder) if write_log else ({}, {}))
+    if not run.get("sers"):
+        return
+    jpeg = make_jpeg(folder)
+    path = data / "Run log.json"
+    equipment = json.loads(path.read_text()).get("equipment", {}) if path.exists() else {}
+    if not write_log and path.exists():
+        e = json.loads(path.read_text())
+        entry, issues = e["runs"].get(base_name(folder), {}), e.get("issues", {})
+        run.setdefault("_moon", None)
+    report(folder, run, entry, issues, equipment, jpeg)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("paths", nargs="+", type=Path)
+    ap.add_argument("--no-log", action="store_true", help="leave the run log alone")
+    args = ap.parse_args()
+    datas = set()
+    for p in args.paths:
+        p = p.expanduser().resolve()
+        is_run = RUN.match(p.name) or (p / "session.ndjson").exists() or (p / "captures").is_dir()
+        runs = [p] if is_run else sorted(c for c in p.iterdir() if c.is_dir() and RUN.match(c.name))
+        if not runs:
+            sys.exit(f"No run folders in {p}.")
+        for f in runs:
+            # The run log is for runs named by their time (not a test's copy).
+            log_it = not args.no_log and bool(RUN.match(f.name))
+            finish(f, log_it)
+            if log_it:
+                datas.add(f.parent)
+    if not args.no_log:
+        for d in datas:
+            render_log(d)
+
+
+if __name__ == "__main__":
+    main()

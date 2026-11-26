@@ -28,6 +28,9 @@ struct RunRecord: Codable {
     }
 
     var app = "Moon Mosaic"
+    /// The commit this build was made from ("-modified" with uncommitted
+    /// changes; nil when not run from the built app).
+    var version: String? = RunRecord.version
     /// When this build of the app was made (its executable's date).
     var build: Date?
     var started: Date
@@ -97,6 +100,18 @@ struct RunRecord: Codable {
         for f in folders {
             try? data.write(to: f.appendingPathComponent("run-record.json"))
         }
+    }
+
+    static var version: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    }
+
+    /// "Moon Mosaic 023dfcf, built 2026-11-26 06:40" for the log.
+    static var versionLine: String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return "Moon Mosaic \(version ?? "(not a built app)")"
+            + (buildDate.map { ", built \(f.string(from: $0))" } ?? "")
     }
 
     static var buildDate: Date? {

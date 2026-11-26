@@ -7,7 +7,7 @@
 
     moon_process_check.py <session folder>
 
-Compares <session>/mosaic.tif with <session>/truth.pgm (written by
+Compares <session>/Moon_<session>.tif with <session>/truth.pgm (written by
 MoonMosaicSynth: the whole Moon in the camera's orientation and scale,
 centred) and fails unless the mosaic is in place, covers the Moon, and has no
 misplaced tiles (which show as ghosted craters in 128-pixel blocks).
@@ -19,6 +19,14 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
+
+
+def mosaic_path(folder: Path) -> Path:
+    """The stitched mosaic: Moon_<session>.tif since 2026-11-26, mosaic.tif before."""
+    for p in (folder / f"Moon_{folder.name}.tif", folder / "mosaic.tif"):
+        if p.exists():
+            return p
+    return folder / f"Moon_{folder.name}.tif"
 
 def read_pgm(path: Path) -> np.ndarray:
     data = path.read_bytes()
@@ -46,7 +54,7 @@ def offset(a: np.ndarray, b: np.ndarray) -> tuple[int, int]:
 def main() -> None:
     folder = Path(sys.argv[1])
     truth = read_pgm(folder / "truth.pgm")
-    mosaic = tifffile.imread(folder / "mosaic.tif").astype(np.float32)
+    mosaic = tifffile.imread(mosaic_path(folder)).astype(np.float32)
     covered = mosaic[..., -1] > 0 if mosaic.ndim == 3 else np.ones(mosaic.shape, bool)
     mosaic = mosaic[..., 0] if mosaic.ndim == 3 else mosaic
     if mosaic.shape != truth.shape:

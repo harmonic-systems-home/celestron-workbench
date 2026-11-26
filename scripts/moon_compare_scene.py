@@ -7,7 +7,7 @@
 
     moon_compare_scene.py <session folder> [--scene IMAGE] [--out DIR]
 
-The session's mosaic.tif (from moon-process.sh) against the scene its
+The session's mosaic (Moon_<session>.tif) (from moon-process.sh) against the scene its
 session.ndjson names, which is looked for under sim-scenes/ beside the
 session folder unless --scene gives it. The scene is found in the mosaic:
 the turn and mirroring (searched whole), the scale and the shift. Then it
@@ -44,6 +44,14 @@ BLOCK = 128
 
 # Helpers ----------------------------------------------------------------------
 
+
+
+def mosaic_path(folder: Path) -> Path:
+    """The stitched mosaic: Moon_<session>.tif since 2026-11-26, mosaic.tif before."""
+    for p in (folder / f"Moon_{folder.name}.tif", folder / "mosaic.tif"):
+        if p.exists():
+            return p
+    return folder / f"Moon_{folder.name}.tif"
 
 def disc(img: np.ndarray) -> tuple[float, float, float]:
     """The Moon's centre (y, x) and radius: the biggest bright blob, filled."""
@@ -126,7 +134,7 @@ def main() -> None:
     folder = args.session.expanduser().resolve()
 
     plan = None
-    for line in open(folder / "session.ndjson"):
+    for line in open(next(p for p in (folder / "captures" / "session.ndjson", folder / "session.ndjson") if p.exists())):
         if line.strip():
             r = json.loads(line)
             if r.get("type") == "plan":
@@ -140,7 +148,7 @@ def main() -> None:
     out = args.out or folder / "processing" / "compare"
     out.mkdir(parents=True, exist_ok=True)
 
-    m = tifffile.imread(folder / "mosaic.tif").astype(np.float32)
+    m = tifffile.imread(mosaic_path(folder)).astype(np.float32)
     if m.ndim == 2:
         m = m[..., None]
     covered = m[..., -1] > 0 if m.shape[2] in (2, 4) else np.ones(m.shape[:2], bool)

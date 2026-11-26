@@ -19,8 +19,14 @@
    lit Moon comes out grey.
 4. Turn it to the sky's view, altitude up: the calibration's camera turn and
    mirroring (a star diagonal) undone, to the nearest quarter turn.
-5. Write <session>/mosaic.tif, 16 bits per channel. Work files go in
+5. Write <session>/Moon_<session name>.tif, 16 bits per channel, and the
+   numbers above to processing/stitch.json. Work files go in
    <session>/processing/; stacked tiles there are reused on a second run.
+6. Run moon_finish.py on the session: the capture moved into captures/, a
+   JPEG beside the TIFF, report.pdf, and the run log brought up to date.
+
+The capture (the tile SERs, session.ndjson, log.txt, run-record.json) is
+read from <session>/captures/, or from <session> itself as the app writes it.
 
 Reads session.ndjson (written by the app): the last plan line, and for each
 tile the last line about it.
@@ -38,6 +44,9 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+# The numbers this run prints, for the report (processing/stitch.json).
+REPORT: dict = {}
 import tifffile
 
 HUGIN_DEFAULT = "/Applications/Hugin/tools_mac"
@@ -378,6 +387,7 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
     for q, t in enumerate(tiles):
         out[t["id"]] = (float(px[idx[q]]) - sx, float(py[idx[q]]) - sy) if q in idx else t["logged"]
     print(f"  {links_found} pairs matched; {len(used)} agree; {len(idx)} of {n} tiles placed by them.")
+    REPORT.update(pairs_matched=links_found, pairs_agree=len(used), tiles_placed_by_images=len(idx))
     return out, len(used)
 
 
@@ -404,6 +414,7 @@ def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], 
     sx, sy = np.hypot(*a2[:, 0]), np.hypot(*a2[:, 1])
     turn = math.degrees(math.atan2(a2[1, 0], a2[0, 0]))
     print(f"  The images against the log: ×{sx:.3f} across, ×{sy:.3f} up and down, turned {turn:+.2f}°.")
+    REPORT.update(scale_across=round(sx, 4), scale_up_down=round(sy, 4), turn_deg=round(turn, 2))
     lo = np.array([o[0] for o in offs])
     po = np.array([o[1] for o in offs])
     print(
@@ -411,6 +422,10 @@ def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], 
         f"{(lo > 60).sum()} tiles over 60″. Plan off by median {np.median(po):.0f}″, worst {po.max():.0f}″."
     )
     print(f"  Each tile's offsets: {path}")
+    REPORT.update(
+        log_off_median_arcsec=round(float(np.median(lo))), log_off_worst_arcsec=round(float(lo.max())),
+        tiles_over_60_arcsec=int((lo > 60).sum()),
+        plan_off_median_arcsec=round(float(np.median(po))), plan_off_worst_arcsec=round(float(po.max())))
 
 
 # Stitching --------------------------------------------------------------------
@@ -647,7 +662,8 @@ def main() -> None:
     args = ap.parse_args()
 
     folder = args.session.expanduser().resolve()
-    plan, tiles = load_session(folder)
+    raw = folder / "captures" if (folder / "captures" / "session.ndjson").exists() else folder
+    plan, tiles = load_session(raw)
     if not tiles:
         sys.exit("No captured tiles in the session log.")
     if not os.path.exists(os.path.join(args.hugin, "nona")):
@@ -665,7 +681,7 @@ def main() -> None:
     stacked = []
     quick = []  # tiles PSS couldn't align (mostly sky), stacked here instead
     for n, tile in enumerate(tiles, 1):
-        ser = folder / tile["file"]
+        ser = raw / tile["file"]
         out = work / "stacked" / (Path(tile["file"]).stem + ".tif")
         if not out.exists() and not (use_pss and pss_stack(pss, ser, out)):
             if use_pss:
@@ -677,6 +693,7 @@ def main() -> None:
     if quick:
         ids = ", ".join(str(i) for i in quick)
         print(f"  PSS found too little to align on in tiles {ids}; quick-stacked those.")
+    REPORT.update(tiles_stacked=len(tiles), tiles_planned=len(plan["tiles"]), stacker=how, quick_stacked=quick)
 
     match_channels([p for _, p in stacked])
     pad_to_frame([p for _, p in stacked], plan["frameHeight"], plan["frameWidth"])
@@ -687,7 +704,7 @@ def main() -> None:
     for tile, _ in stacked:
         tile["center"] = placed[tile["id"]]
     print("Stitching with Hugin (positions from the session log).")
-    mosaic = folder / "mosaic.tif"
+    mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     try:
         kept, reset = stitch(args.hugin, work, stacked, plan, mosaic)
     except subprocess.CalledProcessError as e:
@@ -695,14 +712,25 @@ def main() -> None:
         detail = (e.stderr or b"").decode(errors="replace").strip().splitlines()[-3:]
         sys.exit(f"{tool} failed: " + " / ".join(detail))
     print(f"  {kept} control points between overlapping tiles.")
+    REPORT.update(control_points=kept)
     gains = balance_colour(mosaic)
     if gains:
         print("  Colour balanced: red ×{:.2f}, green ×{:.2f}, blue ×{:.2f}.".format(*gains))
-    print("  " + to_sky_view(mosaic, plan["calibration"]).capitalize() + ".")
+        REPORT.update(colour_gains=[round(g, 3) for g in gains])
+    view = to_sky_view(mosaic, plan["calibration"])
+    print("  " + view.capitalize() + ".")
+    REPORT.update(orientation=view)
     if reset:
         ids = ", ".join(str(i) for i in sorted(reset))
         print(f"  Placed from the log alone (no reliable match): tiles {ids}.")
+    REPORT.update(placed_from_log_alone=sorted(reset or []), image=mosaic.name)
+    (work / "stitch.json").write_text(json.dumps(REPORT, indent=1) + "\n")
+    old = folder / "mosaic.tif"  # the name before 2026-11-26
+    if old.exists():
+        old.unlink()
     print(f"Wrote {mosaic}")
+    finish = Path(__file__).with_name("moon_finish.py")
+    subprocess.run([str(finish), str(folder)], check=False)
 
 
 if __name__ == "__main__":

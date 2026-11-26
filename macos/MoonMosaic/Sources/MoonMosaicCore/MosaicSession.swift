@@ -1378,7 +1378,8 @@ public final class MosaicSession: @unchecked Sendable {
                 record {
                     try log.done(
                         id, file: r.file, frames: r.frames, sharpness: r.sharpness, start: r.start,
-                        end: r.end, positionDeg: r.position, measured: r.measured)
+                        end: r.end, positionDeg: r.position, measured: r.measured,
+                        exposureUs: settings.exposureUs, gain: settings.gain)
                 }
                 set(id, .done(file: r.file, frames: r.frames, sharpness: r.sharpness))
             } catch {
