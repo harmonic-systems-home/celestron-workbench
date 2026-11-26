@@ -53,7 +53,8 @@ import Testing
     let k = 1 / 3.0
     let cal = CameraCalibration(a: -k, b: 0, c: 0, d: k)
     let plan = MosaicPlanner.plan(
-        moonDiameterDeg: 0.52, calibration: cal, frameWidth: 640, frameHeight: 360, margin: 0.5)
+        moonDiameterDeg: 0.52, calibration: cal, frameWidth: 640, frameHeight: 360, margin: 0.5,
+        spread: false)
     var stacks: [Int: QuickStack] = [:]
     var states: [Int: TileState] = [:]
     var skyOnly = 0

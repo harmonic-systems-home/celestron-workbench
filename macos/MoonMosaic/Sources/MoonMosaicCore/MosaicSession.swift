@@ -1076,7 +1076,7 @@ public final class MosaicSession: @unchecked Sendable {
         let grid = MosaicPlanner.plan(
             moonDiameterDeg: 2 * reach / 3600, calibration: calibration,
             frameWidth: camera.info.width, frameHeight: camera.info.height,
-            overlap: -settings.surveySpacing + 1, margin: 0)
+            overlap: -settings.surveySpacing + 1, margin: 0, spread: false)
         let stops = grid.tiles.map(\.pointing).filter {
             hypot($0.x, $0.y) <= reach + Double(max(camera.info.width, camera.info.height))
                 * calibration.arcsecPerPixel

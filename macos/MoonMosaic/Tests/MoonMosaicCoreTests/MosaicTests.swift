@@ -24,7 +24,7 @@ import Testing
     // A tile planned at pixel c of the reference frame: pointing there puts
     // the sky point the reference frame saw at c in the middle of the frame.
     let plan = MosaicPlanner.plan(
-        moonDiameterDeg: 0.52, calibration: calibration, frameWidth: 640, frameHeight: 360)
+        moonDiameterDeg: 0.52, calibration: calibration, frameWidth: 640, frameHeight: 360, spread: false)
     let tile = plan.tiles[plan.tiles.count / 3]
     camera.pointing = (0, 0)
     let want = camera.sky(u: tile.center.x, v: tile.center.y)
@@ -78,10 +78,48 @@ import Testing
                 nearX * nearX + nearY * nearY < rr * rr, "\(diameter)°: tile \(tile.id) is all sky")
         }
     }
-    // Consecutive tiles in a row are one step apart, always the same way.
-    for (p, q) in zip(plan.tiles, plan.tiles.dropFirst()) where p.row == q.row {
-        #expect(abs((q.center.x - p.center.x) - 1920 * 0.75) < 1e-6)
+    // Consecutive tiles in a row are one step apart, always the same way,
+    // overlapping by at least the 25% asked.
+    let steps = zip(plan.tiles, plan.tiles.dropFirst()).filter { $0.0.row == $0.1.row }.map { $0.1.center.x - $0.0.center.x }
+    #expect(!steps.isEmpty)
+    for d in steps {
+        #expect(abs(d - steps[0]) < 1e-6 && d > 0 && d <= 1920 * 0.75 + 1e-6, "step \(d)")
     }
+}
+
+/// A frame a large share of the Moon (2026-11-25, a wider camera: the Moon
+/// about 1.7 frames across and 3 high): the grid spreads to fit, so it
+/// covers the disk with fewer tiles than one stepped from the centre, and
+/// no edge tile hangs more than about half a frame past the limb.
+@Test(arguments: [0.278, 0.59, 0.45, 0.75, 1.0])
+func aWideFrameSpreadsTheGridToFit(arcsecPerPixel: Double) {
+    let k = 1 / arcsecPerPixel
+    let t = 90 * Double.pi / 180
+    let cal = CameraCalibration(a: k * cos(t), b: -k * sin(t), c: k * sin(t), d: k * cos(t))
+    let plan = MosaicPlanner.plan(moonDiameterDeg: 0.556, calibration: cal, frameWidth: 1920, frameHeight: 1080)
+    let old = MosaicPlanner.plan(
+        moonDiameterDeg: 0.556, calibration: cal, frameWidth: 1920, frameHeight: 1080, spread: false)
+    #expect(plan.tiles.count <= old.tiles.count, "\(plan.tiles.count) against \(old.tiles.count)")
+    let r = plan.moonRadiusPixels
+    for y in stride(from: -r, through: r, by: r / 40) {
+        for x in stride(from: -r, through: r, by: r / 40) where x * x + y * y <= r * r {
+            let covered = plan.tiles.contains { abs(x - $0.center.x) <= 960 && abs(y - $0.center.y) <= 540 }
+            #expect(covered, "(\(x), \(y)) not covered")
+            if !covered { return }
+        }
+    }
+    // Spread, the grid's outer edges are half the overlap past the reach
+    // (3% margin); stepped (kept when no worse), at least that.
+    let reach = r * 1.03
+    let right = plan.tiles.map { $0.center.x + 960 }.max() ?? 0
+    let bottom = plan.tiles.map { $0.center.y + 540 }.max() ?? 0
+    #expect(right >= reach + 0.125 * 1920 - 1e-6, "right edge \(right), reach \(reach)")
+    #expect(bottom >= reach + 0.125 * 1080 - 1e-6, "bottom edge \(bottom), reach \(reach)")
+    if plan.tiles.count < old.tiles.count {
+        #expect(abs(right - (reach + 0.125 * 1920)) < 1e-6, "right edge \(right), reach \(reach)")
+        #expect(abs(bottom - (reach + 0.125 * 1080)) < 1e-6, "bottom edge \(bottom), reach \(reach)")
+    }
+    print("\(arcsecPerPixel)″/px: \(plan.tiles.count) tiles (stepped from the centre: \(old.tiles.count))")
 }
 
 @Test func axesWidenAzimuthByAltitude() {
@@ -112,7 +150,9 @@ import Testing
         MosaicPlanner.markLit(
             MosaicPlanner.plan(moonDiameterDeg: 2 * r / 3600, calibration: cal, frameWidth: 1920, frameHeight: 1080, margin: 0.2),
             calibration: cal, phase: phase, radiusArcsec: r))
-    #expect(plan.tiles.count > without.tiles.count, "\(plan.tiles.count) with the glow, \(without.tiles.count) without")
+    // (Not a count against `without`: a grid spread to fit lays out its
+    // rows afresh for each reach, so the glow's can even take fewer.)
+    #expect(!plan.tiles.isEmpty && !without.tiles.isEmpty)
     // Is a sky point (″ from the centre) inside some tile's frame?
     func covered(_ s: SkyOffset) -> Bool {
         let p = cal.image(for: s)
