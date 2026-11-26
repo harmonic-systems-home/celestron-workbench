@@ -385,12 +385,7 @@ final class AppModel {
     }
 
     /// When the app opened, naming its log file (local time, sortable).
-    private static let launchStamp: String = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd_HHmmss"
-        return f.string(from: Date())
-    }()
+    private static let launchStamp = folderStamp()
 
     func say(_ text: String) {
         let stamp = Self.clock.string(from: Date())
@@ -432,8 +427,7 @@ final class AppModel {
         let simulate = self.simulate
         let simCamera = simulate || simulatedCamera
         let setup = setHandController ? (latitudeDeg: latitude, longitudeDeg: longitude) : nil
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(
-            of: ":", with: "-")
+        let stamp = folderStamp()
         let trace = folder.appendingPathComponent("mount-traces")
             .appendingPathComponent("\(stamp).ndjson")
         busy = "Connecting"
@@ -544,7 +538,7 @@ final class AppModel {
             })
         // Everything from connect on: the log and the calibration and survey
         // frames, so a failed setup can be studied later.
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = folderStamp()
         let setup = folder.appendingPathComponent(
             camera.camera is SimCamera || mount.opened.simulated ? "setup-\(stamp)-simulated" : "setup-\(stamp)")
         try? FileManager.default.createDirectory(at: setup, withIntermediateDirectories: true)
@@ -1393,8 +1387,7 @@ final class AppModel {
             // other tiles in this one (2026-11-25: two left from an earlier
             // run showed as bold frames beside the camera's).
             selected = []
-            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(
-                of: ":", with: "-")
+            let stamp = folderStamp()
             // A rehearsal's folder says so in its name too.
             let simulated = simulate || camera?.camera is SimCamera
             runFolder = folder.appendingPathComponent(simulated ? stamp + "-simulated" : stamp)
@@ -1976,4 +1969,14 @@ struct MoonMap: Equatable {
     /// vectors in its pixels, y down).
     var azAxis: PixelOffset
     var altAxis: PixelOffset
+}
+
+/// A folder or file name's time, in local time like the log's own name, so
+/// it matches the clock ("2026-11-25_200313"; 2026-11-26: the run folders'
+/// UTC names matched no time anyone sees). 24-hour, so names sort by time.
+func folderStamp(_ date: Date = Date()) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd_HHmmss"
+    return f.string(from: date)
 }
