@@ -476,9 +476,12 @@ def stitch(
     for old in work.glob("remap*.tif"):
         old.unlink()
     hugin(tools, "nona", "-m", "TIFF_m", "-z", "LZW", "-o", str(work / "remap"), str(final))
+    # Seams by the nearest-feature transform: enblend's default graph-cut
+    # left one tile's share black, a hole in the middle of the Moon (the
+    # 2026-11-26 ASI482MC run: every remap was whole).
     hugin(
-        tools, "enblend", "--compression=LZW", "-o", str(out),
-        *sorted(str(p) for p in work.glob("remap*.tif")),
+        tools, "enblend", "--compression=LZW", "--primary-seam-generator=nearest-feature-transform",
+        "-o", str(out), *sorted(str(p) for p in work.glob("remap*.tif")),
     )
     return kept, reset
 
