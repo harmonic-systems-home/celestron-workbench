@@ -384,8 +384,9 @@ final class AppModel {
         if night != isNight { isNight = night }
     }
 
-    /// When the app opened, naming its log file (local time, sortable).
-    private static let launchStamp = folderStamp()
+    /// This launch's log file, named when the app first speaks (local
+    /// time, sortable).
+    private var launchLogName: String?
 
     func say(_ text: String) {
         let stamp = Self.clock.string(from: Date())
@@ -394,8 +395,9 @@ final class AppModel {
         let line = Data("\(stamp)  \(text)\n".utf8)
         // Every on-screen message also goes to this launch's log, from the
         // moment the app opens, connected or not.
-        let launchLog = folder.appendingPathComponent("logs")
-            .appendingPathComponent("\(Self.launchStamp).txt")
+        let logs = folder.appendingPathComponent("logs")
+        if launchLogName == nil { launchLogName = stampedName(in: logs) { "\($0).txt" } }
+        let launchLog = logs.appendingPathComponent(launchLogName!)
         try? FileManager.default.createDirectory(
             at: launchLog.deletingLastPathComponent(), withIntermediateDirectories: true)
         for url in [runFolder, setupFolder].compactMap({ $0?.appendingPathComponent("log.txt") }) + [launchLog] {
@@ -427,9 +429,8 @@ final class AppModel {
         let simulate = self.simulate
         let simCamera = simulate || simulatedCamera
         let setup = setHandController ? (latitudeDeg: latitude, longitudeDeg: longitude) : nil
-        let stamp = folderStamp()
-        let trace = folder.appendingPathComponent("mount-traces")
-            .appendingPathComponent("\(stamp).ndjson")
+        let traces = folder.appendingPathComponent("mount-traces")
+        let trace = traces.appendingPathComponent(stampedName(in: traces) { "\($0).ndjson" })
         busy = "Connecting"
         Task.detached {
             do {
@@ -538,9 +539,9 @@ final class AppModel {
             })
         // Everything from connect on: the log and the calibration and survey
         // frames, so a failed setup can be studied later.
-        let stamp = folderStamp()
+        let simulatedSetup = camera.camera is SimCamera || mount.opened.simulated
         let setup = folder.appendingPathComponent(
-            camera.camera is SimCamera || mount.opened.simulated ? "setup-\(stamp)-simulated" : "setup-\(stamp)")
+            stampedName(in: folder) { simulatedSetup ? "setup-\($0)-simulated" : "setup-\($0)" })
         try? FileManager.default.createDirectory(at: setup, withIntermediateDirectories: true)
         session.diagnostics = setup
         session.sun.overrideDeg = sunOverrideDeg
@@ -1387,10 +1388,10 @@ final class AppModel {
             // other tiles in this one (2026-11-25: two left from an earlier
             // run showed as bold frames beside the camera's).
             selected = []
-            let stamp = folderStamp()
             // A rehearsal's folder says so in its name too.
             let simulated = simulate || camera?.camera is SimCamera
-            runFolder = folder.appendingPathComponent(simulated ? stamp + "-simulated" : stamp)
+            runFolder = folder.appendingPathComponent(
+                stampedName(in: folder) { simulated ? $0 + "-simulated" : $0 })
             try FileManager.default.createDirectory(
                 at: runFolder!, withIntermediateDirectories: true)
             sync()
@@ -1971,12 +1972,21 @@ struct MoonMap: Equatable {
     var altAxis: PixelOffset
 }
 
-/// A folder or file name's time, in local time like the log's own name, so
-/// it matches the clock ("2026-11-25_200313"; 2026-11-26: the run folders'
-/// UTC names matched no time anyone sees). 24-hour, so names sort by time.
-func folderStamp(_ date: Date = Date()) -> String {
+/// A new folder or file name in `dir` by the local time to the minute
+/// ("2026-11-25_20-03"), with the seconds only when that's taken
+/// ("2026-11-25_20-03-13"). Local, so it matches the clock and the log
+/// (2026-11-26: the UTC names matched no time anyone sees); 24-hour, so the
+/// names sort by time.
+func stampedName(in dir: URL, at date: Date = Date(), _ name: (String) -> String = { $0 }) -> String {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "yyyy-MM-dd_HHmmss"
-    return f.string(from: date)
+    let free = { (n: String) in !FileManager.default.fileExists(atPath: dir.appendingPathComponent(n).path) }
+    f.dateFormat = "yyyy-MM-dd_HH-mm"
+    if case let n = name(f.string(from: date)), free(n) { return n }
+    f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+    let stamp = f.string(from: date)
+    if case let n = name(stamp), free(n) { return n }
+    var i = 2
+    while !free(name("\(stamp)-\(i)")) { i += 1 }
+    return name("\(stamp)-\(i)")
 }
