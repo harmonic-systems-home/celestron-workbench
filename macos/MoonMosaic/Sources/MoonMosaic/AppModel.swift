@@ -1389,6 +1389,10 @@ final class AppModel {
         uncentredPlanWarnedAt = nil
         do {
             try session.makePlan(allowWithoutCentre: true)
+            // Tiles picked for Redo belong to the last plan: their ids mean
+            // other tiles in this one (2026-11-25: two left from an earlier
+            // run showed as bold frames beside the camera's).
+            selected = []
             let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(
                 of: ":", with: "-")
             // A rehearsal's folder says so in its name too.

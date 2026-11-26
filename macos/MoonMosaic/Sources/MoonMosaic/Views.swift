@@ -796,14 +796,18 @@ struct TileGrid: View {
                     if let plan = model.plan {
                         ForEach(plan.tiles) { tile in
                             let r = layout.rect(tile, plan)
+                            // Picked for Redo: shaded and outlined, unlike
+                            // the camera's frame (a bold outline only).
+                            let picked = model.selected.contains(tile.id)
                             Rectangle()
                                 .fill(color(tile.id))
+                                .overlay(Rectangle().fill(picked ? palette.bright.opacity(0.3) : .clear))
                                 .contentShape(Rectangle())
                                 .overlay(
                                     Rectangle().stroke(
-                                        model.selected.contains(tile.id) ? palette.bright : grid,
+                                        picked ? palette.bright : grid,
                                         style: StrokeStyle(
-                                            lineWidth: model.selected.contains(tile.id) ? 3 : 1,
+                                            lineWidth: picked ? 1.5 : 1,
                                             // Dark-side tiles (for the Earthshine pass) dashed.
                                             dash: tile.lit ? [] : [4, 3]))
                                 )
