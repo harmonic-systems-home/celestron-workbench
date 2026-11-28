@@ -299,18 +299,28 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
     place. Returns {id: (x, y)} and the matches used."""
     tiles = [t for t, _ in stacked]
     coarse = [detail(p, step) for _, p in stacked]
+    # Sky alone (under 0.3% of the frame Moon) has nothing to match: its noise
+    # and glow matched falsely (2026-11-25_20-03: tile 56, 489″ off). Such a
+    # tile keeps its logged place.
+    lum = []
+    for _, p in stacked:
+        img = tifffile.imread(p).astype(np.float32)
+        lum.append(img[..., : min(3, img.shape[2])].mean(axis=2) if img.ndim == 3 else img)
+    top = max(float(np.percentile(a, 99.5)) for a in lum)
+    sky = {q for q, a in enumerate(lum) if lit_fraction(a, top) < 0.003}
+    del lum
     fine_step = 2
     fine = [detail(p, fine_step) for _, p in stacked]
     n = len(tiles)
     links = []  # (i, j, dy, dx, score): tile j's centre less tile i's, full pixels
     for i in range(n):
         a, ca = coarse[i]
-        if a[ca].std() < 1:
+        if i in sky or a[ca].std() < 1:
             continue
         h, w = a.shape
         for j in range(i + 1, n):
             b, cb = coarse[j]
-            if b[cb].std() < 1:
+            if j in sky or b[cb].std() < 1:
                 continue
             # Only tiles the log puts near enough to overlap (it is right to
             # a fraction of a frame), and any shift between them searched.
@@ -386,8 +396,27 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
     out = {}
     for q, t in enumerate(tiles):
         out[t["id"]] = (float(px[idx[q]]) - sx, float(py[idx[q]]) - sy) if q in idx else t["logged"]
-    print(f"  {links_found} pairs matched; {len(used)} agree; {len(idx)} of {n} tiles placed by them.")
-    REPORT.update(pairs_matched=links_found, pairs_agree=len(used), tiles_placed_by_images=len(idx))
+    # The log is right to about half a frame; a tile the images put far
+    # beyond that was matched falsely (a limb's curve matches itself all
+    # along: 2026-11-25_20-03 tile 58, 977″ off), and keeps its logged place.
+    offs = {q: math.hypot(out[tiles[q]["id"]][0] - tiles[q]["logged"][0], out[tiles[q]["id"]][1] - tiles[q]["logged"][1]) for q in idx}
+    limit = max(1.5 * coarse[0][0].shape[0] * step, 4 * float(np.median(list(offs.values()))))
+    far = sorted(tiles[q]["id"] for q, d in offs.items() if d > limit)
+    for q, d in offs.items():
+        if d > limit:
+            out[tiles[q]["id"]] = tiles[q]["logged"]
+    placed = len(idx) - len(far)
+    print(f"  {links_found} pairs matched; {len(used)} agree; {placed} of {n} tiles placed by them.")
+    if sky:
+        print(f"  Sky alone (not matched): tiles {', '.join(str(tiles[q]['id']) for q in sorted(sky))}.")
+    if far:
+        print(
+            "  Matched far from the log (false matches), placed from the log: "
+            + ", ".join(f"tile {tiles[q]['id']} ({d:.0f} px)" for q, d in sorted(offs.items()) if d > limit)
+            + f" (limit {limit:.0f} px).")
+    REPORT.update(
+        pairs_matched=links_found, pairs_agree=len(used), tiles_placed_by_images=placed,
+        sky_tiles=sorted(tiles[q]["id"] for q in sky), far_from_log=far)
     return out, len(used)
 
 
@@ -493,9 +522,12 @@ def stitch(
     hugin(tools, "nona", "-m", "TIFF_m", "-z", "LZW", "-o", str(work / "remap"), str(final))
     # Seams by the nearest-feature transform: enblend's default graph-cut
     # left one tile's share black, a hole in the middle of the Moon (the
-    # 2026-11-26 ASI482MC run: every remap was whole).
+    # 2026-11-26 ASI482MC run: every remap was whole). Not optimised: the
+    # optimiser still dropped stretches the remaps covered (2026-11-25_20-03:
+    # 2% of the disk, a notch in the limb and patches by it).
     hugin(
         tools, "enblend", "--compression=LZW", "--primary-seam-generator=nearest-feature-transform",
+        "--no-optimize",
         "-o", str(out), *sorted(str(p) for p in work.glob("remap*.tif")),
     )
     return kept, reset
@@ -547,7 +579,10 @@ def to_sky_view(path: Path, cal: dict) -> str:
     if q[1, 1] < 0:
         img = img[::-1, :]
     img = np.ascontiguousarray(img)
-    if img.ndim == 3:
+    if img.ndim == 3 and img.shape[2] in (1, 2):  # grey (and alpha)
+        extras = ["unassalpha"] * (img.shape[2] - 1)
+        tifffile.imwrite(path, img, photometric="minisblack", extrasamples=extras or None, compression="lzw")
+    elif img.ndim == 3:
         extras = ["unassalpha"] * (img.shape[2] - 3)
         tifffile.imwrite(path, img, photometric="rgb", extrasamples=extras or None, compression="lzw")
     else:
@@ -605,6 +640,41 @@ def pad_to_frame(paths: list[Path], height: int, width: int) -> None:
             p, out, photometric="rgb" if channels == 3 else "minisblack",
             extrasamples=["unassalpha"], compression="lzw",
         )
+
+
+def mask_sky(paths: list[Path], out_dir: Path) -> list[Path]:
+    """Makes each tile's sky transparent, all but a band beyond the limb, so a
+    tile placed a little wrong can't blend its sky over the Moon in a
+    neighbour (2026-11-25_20-03: tile 59, a strip of limb placed from the
+    log, cut a notch in the limb with its sky). The finished picture's sky
+    is filled with the sky's colour. Writes copies to `out_dir` (the stacks
+    stay as they were) and returns their paths."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    outs = []
+    imgs = {p: tifffile.imread(p) for p in paths}
+    lum = {
+        p: (a[..., :3].mean(axis=2) if a.ndim == 3 and a.shape[2] >= 3 else (a[..., 0] if a.ndim == 3 else a)).astype(np.float32)
+        for p, a in imgs.items()
+    }
+    top = max(float(np.percentile(l, 99.5)) for l in lum.values())
+    for p, a in imgs.items():
+        # Moon (above 4% of its brightness), spread out about 30 px past the limb.
+        near = box_blur(box_blur((lum[p] > 0.04 * top).astype(np.float32), 15), 15) > 1e-3
+        dest = out_dir / p.name
+        outs.append(dest)
+        if a.ndim == 2:
+            a = a[..., None]
+        if a.shape[2] in (2, 4):
+            out = a.copy()
+        else:
+            full = 65535 if a.dtype == np.uint16 else 255
+            out = np.concatenate([a, np.full(a.shape[:2] + (1,), full, a.dtype)], axis=2)
+        out[..., -1][~near] = 0
+        tifffile.imwrite(
+            dest, out, photometric="rgb" if out.shape[2] == 4 else "minisblack",
+            extrasamples=["unassalpha"], compression="lzw",
+        )
+    return outs
 
 
 def drop_far_matches(pto: Path, out: Path, scale: float, limit: float) -> None:
@@ -703,6 +773,15 @@ def main() -> None:
     report_placement([t for t, _ in stacked], placed, plan["calibration"]["arcsecPerPixel"], work / "placement.csv")
     for tile, _ in stacked:
         tile["center"] = placed[tile["id"]]
+    masked = mask_sky([p for _, p in stacked], work / "masked")
+    stacked = [(t, m) for (t, _), m in zip(stacked, masked)]
+    # Sky alone stays out of the mosaic: with nothing to place it by but the
+    # log, its frame can lie over the limb and blend sky into it. The sky's
+    # colour fills what no tile covers.
+    sky = set(REPORT.get("sky_tiles", []))
+    if sky and len(sky) < len(stacked):
+        stacked = [(t, p) for t, p in stacked if t["id"] not in sky]
+        print(f"  {len(sky)} tiles of sky alone left out of the mosaic.")
     print("Stitching with Hugin (positions from the session log).")
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     try:

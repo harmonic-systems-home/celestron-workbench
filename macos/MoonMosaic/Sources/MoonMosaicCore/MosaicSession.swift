@@ -56,6 +56,11 @@ public struct MosaicSettings: Sendable {
     public var darkTiles: DarkTiles = .auto
     /// How a capture moves between tiles.
     public var tileMoves: TileMoves = .goto
+    /// Start finds the centre again first when it was found longer ago than
+    /// this (seconds): the Moon model drifts (2026-11-25: centres 12 and 15
+    /// min old at Start put the tiles off the left and bottom limbs; a fresh
+    /// one 30 s before Start gave the night's clean run). 0 turns it off.
+    public var recentreAfterSeconds: Double = 120
 
     public init(site: Site) {
         self.site = site
@@ -990,7 +995,7 @@ public final class MosaicSession: @unchecked Sendable {
     /// is a small goto near the Moon, checked like any other; none goes
     /// further than `surveyReach` Moon radii from Here.
     @discardableResult
-    public func findCentre() async throws -> MoonCentre.Fit {
+    public func findCentre(keepPlan: Bool = false) async throws -> MoonCentre.Fit {
         guard calibration != nil else { throw MosaicError(description: "Orient the camera first.") }
         // The Moon is in view (Orient Camera needed it): tie the encoders to
         // the sky here if nothing has yet (centred by hand, say).
@@ -1036,7 +1041,9 @@ public final class MosaicSession: @unchecked Sendable {
             (x: ($0.sky.x - fit.centre.x) / radius, y: ($0.sky.y - fit.centre.y) / radius, lit: $0.mean >= fit.levels.lit)
         }
         centreFit = fit
-        plan = nil
+        // The plan's tiles are placed from the centre, so one made before
+        // still fits (Start's own re-centring keeps it).
+        if !keepPlan { plan = nil }
         checkRotation()
         // The aim was relative to the old Here; start again from the centre.
         aimOffset = SkyOffset(x: 0, y: 0)
@@ -1327,6 +1334,28 @@ public final class MosaicSession: @unchecked Sendable {
         // first (Go to Limb, Terminator, Top, Bottom); then tracking alone.
         defer { endStep() }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // A centre found a while ago has drifted with the Moon model: find
+        // it again before the first tile (the same Orient Moon the operator
+        // runs). The plan is kept: its tiles are placed from the centre.
+        if settings.recentreAfterSeconds > 0, centreFit != nil, let since = centreFixedAt,
+            clock().timeIntervalSince(since) > settings.recentreAfterSeconds
+        {
+            let age = clock().timeIntervalSince(since)
+            onEvent(
+                .message(
+                    String(
+                        format: "The centre was found %@ ago: finding it again before the first tile.",
+                        age < 120 ? String(format: "%.0f s", age) : String(format: "%.0f min", age / 60))))
+            onEvent(.detail("Finding the centre again before the first tile"))
+            do {
+                try await findCentre(keepPlan: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                onEvent(.message("Couldn't find the centre again (\(error)); capturing from the last one."))
+            }
+            onEvent(.detail(nil))
+        }
         try camera.configure(exposureUs: settings.exposureUs, gain: settings.gain)
         let log = SessionLog(folder: folder)
         if loggedPlanIn != folder, let calibration, let here {

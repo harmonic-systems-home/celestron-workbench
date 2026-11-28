@@ -245,7 +245,8 @@ def tidy(folder: Path) -> Path:
 
 def make_jpeg(folder: Path) -> Path | None:
     """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): flattened onto
-    black, 8 bits. No Orientation tag (2026-11-18: one made viewers turn it)."""
+    the sky's own colour (2026-11-25_20-03: corners no tile covered showed
+    as black blocks against the grey sky), 8 bits. No Orientation tag (2026-11-18: one made viewers turn it)."""
     src = folder / f"Moon_{base_name(folder)}.tif"
     if not src.exists():
         pngs = sorted(folder.glob("Moon_*.png"), key=lambda p: p.stat().st_mtime)
@@ -263,9 +264,17 @@ def make_jpeg(folder: Path) -> Path | None:
 
         a = tifffile.imread(src).astype(np.float32)
         top = 65535.0 if a.max() > 255 else 255.0
-        rgb = a[..., :3] if a.ndim == 3 else np.repeat(a[..., None], 3, -1)
-        if a.ndim == 3 and a.shape[-1] == 4:
-            rgb = rgb * (a[..., 3:4] / top)
+        if a.ndim == 2:
+            a = a[..., None]
+        grey = a.shape[-1] in (1, 2)
+        rgb = np.repeat(a[..., :1], 3, -1) if grey else a[..., :3]
+        if a.shape[-1] in (2, 4):
+            alpha = a[..., -1:] / top
+            # The sky: covered pixels well below the Moon's brightness.
+            covered = alpha[..., 0] > 0.99
+            dim = rgb.mean(axis=-1) < 0.1 * top
+            sky = np.median(rgb[covered & dim], axis=0) if (covered & dim).any() else np.zeros(3)
+            rgb = rgb * alpha + sky * (1 - alpha)
         img = Image.fromarray((rgb / top * 255).clip(0, 255).astype(np.uint8))
     else:
         img = Image.open(src).convert("RGB")

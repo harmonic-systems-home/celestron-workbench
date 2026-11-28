@@ -5,7 +5,7 @@ import MoonMosaicCore
 // camera for many seeded scenarios, one after another, with a JSON record.
 //
 //   swift run -c release MoonMosaicRehearse [first-seed] [count] [--tiles N] [--speed K] [--out file.json] [--keep dir] [--verbose]
-//       [--camera 662|482|both]
+//       [--camera 662|482|both] [--start-after S [--no-recentre]]
 //   swift run -c release MoonMosaicRehearse --set phases [--rotations 30,210] [--camera 662|482|both] [--phase "waxing crescent"] ...
 //
 // The phases set: each major phase (waxing crescent to waning crescent, full
@@ -97,7 +97,8 @@ for s in scenarios {
             s.cameraRotationDeg, s.diagonal ? " (diagonal)" : "", s.moonOffsetAz, s.moonOffsetAlt, s.seeingArcsec, s.slideX, s.slideY))
     let dir = keep?.appendingPathComponent("seed-\(seed)-\(s.camera.rawValue)")
     if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-    let r = await Rehearsal.run(s, speed: speed, limbCheckAfter: option("--limb-check").flatMap(Double.init) ?? 0, tiles: tiles, folder: dir, log: { if verbose { print("    \($0)") } })
+    let r = await Rehearsal.run(s, speed: speed, limbCheckAfter: option("--limb-check").flatMap(Double.init) ?? 0,
+        startAfter: option("--start-after").flatMap(Double.init) ?? 0, recentreAtStart: !args.contains("--no-recentre"), tiles: tiles, folder: dir, log: { if verbose { print("    \($0)") } })
     for step in r.steps {
         print(String(format: "  %@ %-14@ %6.1f s  %@", step.ok ? "ok  " : "FAIL", step.name, step.seconds, step.note ?? ""))
     }

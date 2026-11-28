@@ -267,9 +267,15 @@ final class AppModel {
         guard var r = runRecord else { return }
         r.touch()
         runRecord = r
-        r.write(to: [setupFolder, runFolder].compactMap { $0 })
+        r.write(to: [setupFolder, openRunFolder].compactMap { $0 })
     }
     private var runFolder: URL?
+    /// The run folder takes the log's lines and the record from its plan to
+    /// the end of its capture (and again for a Redo or Earthshine pass into
+    /// it), not the steps after (2026-11-25: 20-37's log and record went on
+    /// into the Orient Moon and Auto-set made for the next run).
+    private var runFolderOpen = false
+    private var openRunFolder: URL? { runFolderOpen ? runFolder : nil }
     private let paused = Flag()
     /// Per-frame sharpness, shake state and history for the focus assist
     /// (ADR 0022). Fed from the live loop, read by the focus line graph.
@@ -400,7 +406,7 @@ final class AppModel {
         let launchLog = logs.appendingPathComponent(launchLogName!)
         try? FileManager.default.createDirectory(
             at: launchLog.deletingLastPathComponent(), withIntermediateDirectories: true)
-        for url in [runFolder, setupFolder].compactMap({ $0?.appendingPathComponent("log.txt") }) + [launchLog] {
+        for url in [openRunFolder, setupFolder].compactMap({ $0?.appendingPathComponent("log.txt") }) + [launchLog] {
             if let h = try? FileHandle(forWritingTo: url) {
                 h.seekToEndOfFile()
                 h.write(line)
@@ -550,6 +556,7 @@ final class AppModel {
         // own (2026-11-25: the next setup's lines went into 20-11's log, and
         // its record was overwritten with the new camera's).
         runFolder = nil
+        runFolderOpen = false
         say(RunRecord.versionLine)
         let simCam = camera.camera as? SimCamera
         runRecord = RunRecord(
@@ -847,18 +854,21 @@ final class AppModel {
                 self.stepDetail = nil
                 self.finishAt = nil
                 self.sync()
-                if ok && ((resumeHold && wasHolding) || holdAfter) && !self.holding {
-                    self.toggleHold()
-                }
-                if (wasFollowing || self.trackingWanted) && !self.holding && !self.following && self.connected {
-                    self.startFollow()
-                }
                 if let step {
                     if self.flowActive == step { self.flowActive = nil }
                     if ok { self.flowDone.insert(step) }
                     self.logStepTime(step, Date().timeIntervalSince(started), ok: ok)
                 }
                 self.recordStep(step?.title ?? name, started: started, ok: ok, estimate: step?.estimateSeconds)
+                // The capture's lines (its failure and its time too) are in
+                // the run's log and record; the Hold after isn't the run's.
+                if step == .start { self.runFolderOpen = false }
+                if ok && ((resumeHold && wasHolding) || holdAfter) && !self.holding {
+                    self.toggleHold()
+                }
+                if (wasFollowing || self.trackingWanted) && !self.holding && !self.following && self.connected {
+                    self.startFollow()
+                }
             }
         }
     }
@@ -1399,6 +1409,7 @@ final class AppModel {
                 stampedName(in: folder) { simulated ? $0 + "-simulated" : $0 })
             try FileManager.default.createDirectory(
                 at: runFolder!, withIntermediateDirectories: true)
+            runFolderOpen = true
             sync()
             flowDone.insert(.plan)
             say("Saving to \(runFolder!.path)")
@@ -1444,7 +1455,8 @@ final class AppModel {
     }
 
     func start(tiles: [Int]? = nil, checkDisk: Bool = true) {
-        guard let runFolder else { return }
+        // Busy: perform() wouldn't run it (and the run folder would stay open).
+        guard let runFolder, busy == nil else { return }
         let toShoot =
             tiles?.count
             ?? tileStates.values.filter {
@@ -1463,6 +1475,7 @@ final class AppModel {
             return
         }
         paused.value = false
+        runFolderOpen = true
         captureTotal = toShoot
         captureDone = 0
         captureStarted = Date()

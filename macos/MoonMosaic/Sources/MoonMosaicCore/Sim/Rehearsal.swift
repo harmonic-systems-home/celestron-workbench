@@ -160,7 +160,7 @@ public enum Rehearsal {
     /// Moon, Plan, and the first `tiles` sunlit tiles captured.
     public static func run(
         _ scenario: Scenario, site siteIn: Site = Site(latitudeDeg: 40, longitudeDeg: -100), speed: Double = 5,
-        limbCheckAfter: Double = 0,
+        limbCheckAfter: Double = 0, startAfter: Double = 0, recentreAtStart: Bool = true,
         tiles: Int = 2, folder: URL? = nil, log: @escaping @Sendable (String) -> Void = { _ in }
     ) async -> Result {
         var loaded: MoonScene?
@@ -227,6 +227,7 @@ public enum Rehearsal {
             var settings = MosaicSettings(site: site)
             settings.focalLengthMm = 2032
             settings.settleSeconds = 0.7 / speed
+            if !recentreAtStart { settings.recentreAfterSeconds = 0 }
             settings.videoSeconds = 1
             if let e = scenario.exposureUs { settings.exposureUs = e }
             if let g = scenario.gain { settings.gain = g }
@@ -365,12 +366,26 @@ public enum Rehearsal {
             }
             if tiles > 0, let plan = session.plan {
                 let dir = folder ?? FileManager.default.temporaryDirectory.appendingPathComponent("rehearsal-\(scenario.seed)")
-                _ = await step("Capture \(tiles)", {
+                _ = await step("Capture \(tiles)", limit: 180 + startAfter + (recentreAtStart && startAfter > 0 ? 400 : 0), {
+                    // Start a while after the plan (2026-11-25: centres 12
+                    // and 15 min old at Start put tiles off the limbs).
+                    if startAfter > 0 { try await Task.sleep(for: .seconds(startAfter)) }
                     let ids = Array(plan.tiles.filter(\.lit).map(\.id).prefix(tiles))
                     try await session.run(tiles: ids, into: dir)
                     let done = ids.filter { if case .done = session.states[$0] { true } else { false } }.count
                     guard done == ids.count else { throw MosaicError(description: "\(done) of \(ids.count) done") }
-                    return "\(done) tiles"
+                    guard startAfter > 0, let first = plan.tiles.first(where: { $0.id == ids.first }) else {
+                        return "\(done) tiles"
+                    }
+                    // Where the first tile's aim lands on the real Moon now.
+                    try await session.goToSky(first.pointing)
+                    try await Task.sleep(for: .milliseconds(500))
+                    let at = camera.pointing
+                    let off = hypot(at.x - first.pointing.x, at.y - first.pointing.y)
+                    guard off < 90 else {
+                        throw MosaicError(description: String(format: "%d tiles; the first tile's aim lands %.0f″ off after %.0f s", done, off, startAfter))
+                    }
+                    return String(format: "%d tiles; the first tile's aim lands %.0f″ off after %.0f s", done, off, startAfter)
                 })
                 if folder == nil { try? FileManager.default.removeItem(at: dir) }
             }

@@ -235,3 +235,81 @@ func topAndBottomMeasureTheDiameter() async throws {
     #expect(abs(top.distance - radius) < 10, "top \(top.distance), radius \(radius)")
     #expect(abs(bottom.distance - radius) < 10, "bottom \(bottom.distance), radius \(radius)")
 }
+
+/// 2026-11-25: centres 12 and 15 minutes old at Start put the tiles off the
+/// limbs, the Moon model having drifted. Start finds a stale centre again
+/// before the first tile and keeps the plan: here the Moon slides 300″
+/// after the plan, and the tile still lands where it was planned.
+@Test(.timeLimit(.minutes(10)))
+func startFindsAStaleCentreAgainAndKeepsThePlan() async throws {
+    let site = Site(latitudeDeg: 40, longitudeDeg: -100)
+    let epoch = try moonUp(over: site)
+    let started = Date()
+    let clock: @Sendable () -> Date = {
+        epoch.addingTimeInterval(Date().timeIntervalSince(started))
+    }
+    let mount = try MountSession(
+        port: "simulate",
+        safety: ["max_goto_deg": 1.0, "min_altitude_deg": -90.0, "max_altitude_deg": 90.0])
+    let radius = Ephemeris.moon(at: epoch, from: site).diameterDeg * 1800
+    let camera = FakeCamera(
+        width: 640, height: 360, scale: 1.0, rotationDeg: 25, moonRadiusArcsec: radius)
+    camera.elongationDeg = 53
+    camera.sunDirectionDeg = 200
+    camera.earthshine = 0.0006
+    var settings = MosaicSettings(site: site)
+    settings.videoSeconds = 0.4
+    settings.settleSeconds = 0.2
+    settings.focalLengthMm = 600
+    settings.recentreAfterSeconds = 1
+    let messages = Box<[String]>([])
+    let session = MosaicSession(
+        mount: mount, camera: camera, settings: settings, clock: clock,
+        onEvent: {
+            if case .message(let m) = $0 {
+                print("EVENT \(m)")
+                messages.value.append(m)
+            }
+        })
+    // Here is pressed on the lit crescent, as in the test above.
+    let a = 200.0 * .pi / 180
+    let hereOnMoon = (x: 650 * cos(a), y: 650 * sin(a))
+    let firstHere = Box<Here?>(nil)
+    // The real Moon against the model: the shift is added once planned.
+    let slide = Box<(x: Double, y: Double)>((0, 0))
+    camera.provider = { [weak session] in
+        guard let session, let here = firstHere.value,
+            let p = try? session.mount.status().positionsDeg
+        else { return hereOnMoon }
+        let m = session.relativeMove(
+            from: (here.time, [here.azimuthDeg, here.altitudeDeg]), to: (clock(), p))
+        return (m.x + hereOnMoon.x + slide.value.x, m.y + hereOnMoon.y + slide.value.y)
+    }
+    for _ in 0..<50 where try mount.status().positionsDeg == nil {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    try await Task.sleep(for: .milliseconds(600))
+
+    try await session.markHere()
+    firstHere.value = session.here
+    try await session.calibrate()
+    try await session.findCentre()
+    let plan = try session.makePlan()
+    // The lit tile nearest the centre (the slide keeps it on the crescent).
+    let tile = try #require(plan.tiles.filter(\.lit).min { hypot($0.pointing.x, $0.pointing.y) < hypot($1.pointing.x, $1.pointing.y) })
+    slide.value = (300, -150)
+    try await Task.sleep(for: .seconds(1.5))
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "moonmosaic-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let before = camera.history.count
+    try await session.run(tiles: [tile.id], into: folder)
+    #expect(messages.value.contains { $0.contains("finding it again before the first tile") })
+    #expect(session.plan?.tiles.map(\.pointing.x) == plan.tiles.map(\.pointing.x), "the plan was kept")
+    let during = camera.history[before...]
+    // The tile's video is the last thing the camera saw.
+    let mid = try #require(during.last)
+    #expect(
+        hypot(mid.x - tile.pointing.x, mid.y - tile.pointing.y) < 0.1 * 360 + 30,
+        "at \(mid), planned \(tile.pointing)")
+}
