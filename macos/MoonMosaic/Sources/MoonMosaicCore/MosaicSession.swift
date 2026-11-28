@@ -61,6 +61,12 @@ public struct MosaicSettings: Sendable {
     /// min old at Start put the tiles off the left and bottom limbs; a fresh
     /// one 30 s before Start gave the night's clean run). 0 turns it off.
     public var recentreAfterSeconds: Double = 120
+    /// During a capture, the centre is checked against the limb between
+    /// tiles once it was last fixed longer ago than this (seconds), and the
+    /// drift it shows is added to the correction (2026-11-25: 0.4″/s was
+    /// left after the drift measurement, about 170″ over a 7-minute run).
+    /// Each check takes about half a minute. 0 turns it off.
+    public var centreCheckSeconds: Double = 180
 
     public init(site: Site) {
         self.site = site
@@ -148,6 +154,10 @@ public final class MosaicSession: @unchecked Sendable {
     /// When the Moon's centre was last fixed (Orient Moon or a limb check),
     /// on the session's clock.
     public internal(set) var centreFixedAt: Date?
+    /// When a capture last tried a centre check (session clock).
+    var lastCentreCheck: Date?
+    /// When Hold last went to its aim by goto (session clock), and that aim.
+    var lastHoldAim: (at: Date, aim: SkyOffset)?
     /// When the last app move ended (wall clock), for waits on the tube's
     /// ringing.
     var lastMoveEnd = Date.distantPast
@@ -298,6 +308,9 @@ public final class MosaicSession: @unchecked Sendable {
 
     /// The glow beyond the sunlit limb the plan covers (″).
     public func setGlow(_ arcsec: Double) { settings.glowArcsec = max(0, arcsec) }
+
+    /// Each tile's video (seconds), from the next tile on.
+    public func setVideoSeconds(_ seconds: Double) { settings.videoSeconds = max(0.5, seconds) }
 
     /// Sun avoidance's minimum separation (degrees).
     public func setSunLimit(_ deg: Double) { settings.minSunSeparationDeg = deg }
@@ -1383,9 +1396,10 @@ public final class MosaicSession: @unchecked Sendable {
             ?? plan.tiles.filter { $0.lit || settings.darkTiles == .include }.map(\.id).filter {
                 if case .done = states[$0] { return false } else { return true }
             }
-        for id in ids {
+        for (n, id) in ids.enumerated() {
             guard shouldContinue() else { break }
             guard let tile = plan.tiles.first(where: { $0.id == id }) else { continue }
+            if n > 0 { try await checkCentreIfDue() }
             do {
                 set(id, .moving)
                 if settings.tileMoves == .goto {
@@ -1416,6 +1430,35 @@ public final class MosaicSession: @unchecked Sendable {
                 set(id, .failed("\(error)"))
                 if try mount.status().state == "FaultLatched" { throw error }
             }
+        }
+    }
+
+    /// Between tiles: the centre checked against the limb when it was fixed
+    /// longer ago than `centreCheckSeconds` (and no check was tried since).
+    /// From a point on the sunlit part, halfway from the terminator to the
+    /// bright limb, so the probe's frame starts on the lit Moon. A failed
+    /// check leaves the centre as it was and the capture carries on.
+    func checkCentreIfDue() async throws {
+        let now = clock()
+        guard settings.centreCheckSeconds > 0, let fixed = centreFixedAt,
+            now.timeIntervalSince(max(fixed, lastCentreCheck ?? .distantPast)) > settings.centreCheckSeconds
+        else { return }
+        lastCentreCheck = now
+        onEvent(
+            .message(
+                String(
+                    format: "The centre was fixed %.0f s ago: checking it against the limb before the next tile.",
+                    now.timeIntervalSince(fixed))))
+        let phase = Ephemeris.phase(at: now, from: settings.site)
+        let r = Ephemeris.moon(at: now, from: settings.site).diameterDeg * 1800
+        let a = r * (1 - cos(phase.phaseAngleDeg * .pi / 180)) / 2
+        do {
+            try await goToSky(SkyOffset(x: a * phase.brightLimb.x, y: a * phase.brightLimb.y))
+            try await limbCheck()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            onEvent(.message("Centre check failed (\(error)); carrying on from the last centre."))
         }
     }
 
@@ -1542,21 +1585,53 @@ public final class MosaicSession: @unchecked Sendable {
 
     // MARK: Moving
 
+    /// What one Hold tick did.
+    public enum HoldTick: Sendable, Equatable {
+        /// Tracking with the gentle correction.
+        case tracked
+        /// Went to the aim first (the motor controllers' gotos).
+        case aimed
+        /// Sent nothing: the hand controller's position reads are old.
+        case waited
+    }
+
     /// One Hold tick (ADR 0022 amendment 5): a goto to the aim only when not
     /// tracking yet or off by more than about 2′, then tracking at the
     /// Moon's rate with a gentle correction toward the aim. Called every
     /// few seconds, so the image stays put instead of jumping.
-    public func hold() async throws {
+    ///
+    /// Gentle on the hand controller (2026-11-25: after two captures the
+    /// Hold's rate moves ran out of tries 90″ and 236″ off, and in the
+    /// second the hand controller stopped answering). The aim is taken by
+    /// the motor controllers' gotos, as the tiles are, which land whatever
+    /// the replies' delays; at most one a minute at the same aim while
+    /// tracking (a pan's new aim at once), the correction closing the gap; and nothing at all is sent while
+    /// the position reads are more than 3 s old.
+    @discardableResult
+    public func hold() async throws -> HoldTick {
         guard here != nil else { throw MosaicError(description: "Press Here first.") }
         let s = try mount.status()
+        guard !s.linkLost, let age = s.positionsAgeMs, age <= 3_000, let p = s.positionsDeg else {
+            return .waited
+        }
         let aim = try target(aimOffset, at: clock())
-        let error = s.positionsDeg.map {
-            hypot(wrap180(aim.az - $0[0]) * cos(aim.alt * .pi / 180), aim.alt - $0[1])
-        } ?? .infinity
-        if s.tracking == nil || error > 0.033 {
-            try await goToSky(aimOffset)
+        let error = hypot(wrap180(aim.az - p[0]) * cos(aim.alt * .pi / 180), aim.alt - p[1])
+        var tick = HoldTick.tracked
+        // A new aim (a pan) is gone to at once.
+        let recent = lastHoldAim.map {
+            $0.aim == aimOffset && clock().timeIntervalSince($0.at) < 60
+        } ?? false
+        if s.tracking == nil || (error > 0.033 && !recent) {
+            lastHoldAim = (clock(), aimOffset)
+            let off = try await gotoAim { try self.target(self.aimOffset, at: $0) }
+            endStep()
+            if off.map(abs).max() ?? 0 > 15 {
+                onEvent(.message(String(format: "Hold: the gotos ended %.0f″ and %.0f″ behind the aim (azimuth, altitude).", off[0], off[1])))
+            }
+            tick = .aimed
         }
         try await track(aimOffset, correct: true)
+        return tick
     }
 
     /// Tracks the sky point `sky` (relative to the Moon's centre): both axes

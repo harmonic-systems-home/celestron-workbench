@@ -81,6 +81,9 @@ struct ContentView: View {
             isPresented: Binding(
                 get: { model.diskWarning != nil }, set: { if !$0 { model.diskWarning = nil } })
         ) {
+            if let s = model.diskFitSeconds {
+                Button(String(format: "Capture at %.1f s per tile", s)) { model.startShorter() }
+            }
             Button("Capture anyway", role: .destructive) { model.startDespiteDisk() }
             Button("Cancel", role: .cancel) { model.diskWarning = nil }
         } message: {

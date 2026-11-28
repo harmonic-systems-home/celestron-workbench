@@ -14,7 +14,13 @@ final class AppModel {
     var longitude: Double { didSet { save() } }
     var focalLengthMm: Double { didSet { save() } }
     var overlap: Double { didSet { save() } }
-    var videoSeconds: Double { didSet { save() } }
+    var videoSeconds: Double {
+        didSet {
+            save()
+            // Until 2026-11-28 a change waited for the next Connect.
+            session?.setVideoSeconds(videoSeconds)
+        }
+    }
     var exposureMs: Double {
         didSet {
             save()
@@ -1238,14 +1244,30 @@ final class AppModel {
         holdTask = Task.detached { [weak self] in
             // Ends between moves, never in one: a move cut short leaves the
             // mount going with nobody waiting for it.
+            // The hand controller slow to answer: nothing is sent, and the
+            // next try is 30 s on instead of 10 (2026-11-25: it stopped
+            // answering under the Hold after a capture).
+            var waiting = false
             while !stop.value {
+                var ticks = 100
                 do {
-                    try await session.hold()
+                    let tick = try await session.hold()
+                    if tick == .waited {
+                        ticks = 300
+                        if !waiting {
+                            await MainActor.run {
+                                self?.say("Hold: the hand controller is slow to answer; sending nothing until it does.")
+                            }
+                        }
+                    } else if waiting {
+                        await MainActor.run { self?.say("Hold: the hand controller answers again.") }
+                    }
+                    waiting = tick == .waited
                 } catch {
                     await MainActor.run { self?.say("Hold stopped: \(error)") }
                     break
                 }
-                for _ in 0..<100 where !stop.value && !wake.value {
+                for _ in 0..<ticks where !stop.value && !wake.value {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
                 wake.value = false
@@ -1414,13 +1436,20 @@ final class AppModel {
             flowDone.insert(.plan)
             say("Saving to \(runFolder!.path)")
             say(RunRecord.versionLine)
-            let need = Int64(session.plan?.tiles.count ?? 0) * bytesPerTile()
+            let count = session.plan?.tiles.count ?? 0
+            let need = Int64(count) * bytesPerTile()
             if let free = freeBytes(at: runFolder!) {
+                var short = ""
+                if need > free {
+                    short = ". NOT ENOUGH SPACE: free some up before Start"
+                    if let s = videoSecondsThatFit(count, free: free) {
+                        short += String(format: ", or capture %.1f s of video per tile, which fits", s)
+                    }
+                }
                 say(
                     String(
-                        format: "Disk: this run needs about %.1f GB; %.1f GB free%@",
-                        Double(need) / 1e9, Double(free) / 1e9,
-                        need > free ? ". NOT ENOUGH SPACE: free some up before Start." : "."))
+                        format: "Disk: this run needs about %.1f GB; %.1f GB free%@.",
+                        Double(need) / 1e9, Double(free) / 1e9, short))
             }
         } catch {
             say("Plan failed: \(error)")
@@ -1431,6 +1460,8 @@ final class AppModel {
     /// the operator can capture anyway (the estimate may be wrong).
     var diskWarning: String?
     private var diskWarningTiles: [Int]?
+    /// The video per tile that fits the free space, offered on the warning.
+    private(set) var diskFitSeconds: Double?
 
     /// Free space where `url` lives, in bytes.
     private func freeBytes(at url: URL) -> Int64? {
@@ -1446,11 +1477,34 @@ final class AppModel {
         return frame * Int64((80 * videoSeconds).rounded(.up)) + 1_000_000
     }
 
+    /// The longest video per tile (to 0.5 s, at least 1 s) for which `tiles`
+    /// tiles fit in `free` bytes with a tenth spare; nil if none does. The
+    /// frames are oversampled and the best fifth are stacked, so a shorter
+    /// video costs little (2026-11-17 blur budget).
+    private func videoSecondsThatFit(_ tiles: Int, free: Int64) -> Double? {
+        guard tiles > 0 else { return nil }
+        let info = session?.camera.info
+        let frame = Double((info?.width ?? 1920) * (info?.height ?? 1080))
+        let perTile = Double(free) * 0.9 / Double(tiles) - 1_000_000
+        let seconds = (perTile / (frame * 80) * 2).rounded(.down) / 2
+        return seconds >= 1 && seconds < videoSeconds ? seconds : nil
+    }
+
+    /// "Capture at N s per tile" on the low-disk warning: the shorter video
+    /// (kept in Settings), then Start.
+    func startShorter() {
+        guard let s = diskFitSeconds else { return }
+        say(String(format: "Video per tile: %.1f s (was %.1f s), to fit the free disk space.", s, videoSeconds))
+        videoSeconds = s
+        startDespiteDisk()
+    }
+
     /// "Capture anyway" on the low-disk warning.
     func startDespiteDisk() {
         let tiles = diskWarningTiles
         diskWarning = nil
         diskWarningTiles = nil
+        diskFitSeconds = nil
         start(tiles: tiles, checkDisk: false)
     }
 
@@ -1465,10 +1519,12 @@ final class AppModel {
         // 2026-11-19: the disk filled mid-run and the last tiles were lost.
         let need = Int64(toShoot) * bytesPerTile()
         if checkDisk, let free = freeBytes(at: runFolder), need > free {
+            diskFitSeconds = videoSecondsThatFit(toShoot, free: free)
+            let shorter = diskFitSeconds.map { String(format: ", capture %.1f s of video per tile instead of %.1f s (all the tiles fit)", $0, videoSeconds) } ?? ""
             let text = String(
                 format:
-                    "%d tiles need about %.1f GB, and only %.1f GB is free: about %d tiles would fit. Free some space (or pick another folder in Settings), or capture anyway.",
-                toShoot, Double(need) / 1e9, Double(free) / 1e9, Int(free / bytesPerTile()))
+                    "%d tiles need about %.1f GB, and only %.1f GB is free: about %d tiles would fit. Free some space (or pick another folder in Settings)%@, or capture anyway.",
+                toShoot, Double(need) / 1e9, Double(free) / 1e9, Int(free / bytesPerTile()), shorter)
             say("Not enough disk space: " + text)
             diskWarningTiles = tiles
             diskWarning = text

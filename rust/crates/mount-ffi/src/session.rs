@@ -187,6 +187,9 @@ struct Inner {
     sim: Option<Arc<Mutex<SimMount>>>,
     clock: Clock,
     last_step: Nanos,
+    /// Simulated mount only: no position reads are taken until then (a
+    /// hand controller slow to answer, O7), so they grow old.
+    quiet_until: Nanos,
     /// The last idle read: (time, axis-sense degrees, units).
     last_position: Option<(Nanos, [f64; 2], [u32; 2])>,
     /// When a command last ran: a goto starts only from a read made since.
@@ -288,6 +291,7 @@ impl Session {
             sim,
             clock: clock.clone(),
             last_step: now,
+            quiet_until: 0,
             last_position: None,
             last_busy: 0,
             steady: None,
@@ -430,7 +434,8 @@ pub enum Request {
     /// `runaway`: the axis turns `value` deg/s extra for `seconds` (a stuck
     /// hand-controller key); `stall`: the axes stop answering moves
     /// (`value` 1) or answer again (0); `overshoot`: gotos run `value`° past
-    /// and come back; `short`: gotos stop `value`° short; `clear`: all off.
+    /// and come back; `short`: gotos stop `value`° short; `quiet`: no
+    /// position reads for `seconds` (a slow hand controller); `clear`: all off.
     SimFault {
         kind: String,
         #[serde(default)]
@@ -495,6 +500,10 @@ impl Inner {
                 let Some(sim) = &self.sim else {
                     return Err("not a simulated mount".into());
                 };
+                if kind == "quiet" {
+                    self.quiet_until = now + (seconds.max(0.0) * 1e9) as Nanos;
+                    return Ok(json!({ "ok": true, "kind": kind }));
+                }
                 let mut sim = sim.lock().expect("sim mount");
                 let f = sim.faults_mut();
                 let now_ms = (now / MS).max(0) as u64;
@@ -610,6 +619,9 @@ impl Inner {
             self.carry_out(actions, now);
         }
         for p in self.adapter.take_positions() {
+            if now < self.quiet_until {
+                continue;
+            }
             let units = Axis::BOTH.map(|axis| {
                 let motor = wrap_units(deg_to_units(p.deg[axis.index()]));
                 self.settings.flip_units(axis, motor)

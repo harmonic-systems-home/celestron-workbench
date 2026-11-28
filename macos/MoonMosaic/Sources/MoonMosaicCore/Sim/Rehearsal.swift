@@ -142,6 +142,31 @@ public enum Rehearsal {
         }
     }
 
+    /// The rehearsal's record of where tiles landed, and the extra slide
+    /// the real Moon makes after the plan (a lock: the session's events and
+    /// the camera's provider come from other threads).
+    final class Landings: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _plan: MosaicPlan?
+        private var landed: [(id: Int, off: Double, at: Date)] = []
+        private var residual: (x: Double, y: Double, from: Date)?
+
+        var plan: MosaicPlan? {
+            get { lock.withLock { _plan } }
+            set { lock.withLock { _plan = newValue } }
+        }
+        var all: [(id: Int, off: Double, at: Date)] { lock.withLock { landed } }
+        func add(_ id: Int, _ off: Double, _ at: Date) { lock.withLock { landed.append((id, off, at)) } }
+        func startResidual(_ r: (x: Double, y: Double), at t: Date) { lock.withLock { residual = (r.x, r.y, t) } }
+        func residualSlid(at t: Date) -> (x: Double, y: Double) {
+            lock.withLock {
+                guard let r = residual else { return (0, 0) }
+                let s = max(0, t.timeIntervalSince(r.from))
+                return (r.x * s, r.y * s)
+            }
+        }
+    }
+
     public struct Step: Sendable, Codable {
         public let name: String
         public let ok: Bool
@@ -161,6 +186,7 @@ public enum Rehearsal {
     public static func run(
         _ scenario: Scenario, site siteIn: Site = Site(latitudeDeg: 40, longitudeDeg: -100), speed: Double = 5,
         limbCheckAfter: Double = 0, startAfter: Double = 0, recentreAtStart: Bool = true,
+        residual: (x: Double, y: Double) = (0, 0), centreCheckSeconds: Double? = nil,
         tiles: Int = 2, folder: URL? = nil, log: @escaping @Sendable (String) -> Void = { _ in }
     ) async -> Result {
         var loaded: MoonScene?
@@ -228,12 +254,26 @@ public enum Rehearsal {
             settings.focalLengthMm = 2032
             settings.settleSeconds = 0.7 / speed
             if !recentreAtStart { settings.recentreAfterSeconds = 0 }
+            if let centreCheckSeconds { settings.centreCheckSeconds = centreCheckSeconds }
             settings.videoSeconds = 1
             if let e = scenario.exposureUs { settings.exposureUs = e }
             if let g = scenario.gain { settings.gain = g }
+            // Where each tile's video started on the real Moon, against its
+            // aim (″), in capture order.
+            let landings = Landings()
             let session = MosaicSession(
                 mount: mount, camera: camera, settings: settings, clock: clock,
-                onEvent: { if case .message(let m) = $0 { log(m) } })
+                onEvent: { event in
+                    switch event {
+                    case .message(let m): log(m)
+                    case .tile(let id, .capturing):
+                        if let tile = landings.plan?.tiles.first(where: { $0.id == id }) {
+                            let at = camera.pointing
+                            landings.add(id, hypot(at.x - tile.pointing.x, at.y - tile.pointing.y), clock())
+                        }
+                    default: break
+                    }
+                })
             session.diagnostics = folder
             for _ in 0..<100 where try mount.status().positionsDeg == nil {
                 try await Task.sleep(for: .milliseconds(50))
@@ -255,9 +295,10 @@ public enum Rehearsal {
                 let o = MosaicSession.ephemerisOffset(of: p, at: now, site)
                 let alt = Ephemeris.moon(at: now, from: site).horizontal.altDeg
                 let slid = now.timeIntervalSince(t0)
+                let extra = landings.residualSlid(at: now)
                 return (
-                    (wrap180(o.az - o0.az) - dAz) * cos(alt * .pi / 180) * 3600 - slide.x * slid,
-                    (o.alt - o0.alt - dAlt) * 3600 - slide.y * slid
+                    (wrap180(o.az - o0.az) - dAz) * cos(alt * .pi / 180) * 3600 - slide.x * slid - extra.x,
+                    (o.alt - o0.alt - dAlt) * 3600 - slide.y * slid - extra.y
                 )
             }
             defer { try? mount.stopTracking() }
@@ -339,6 +380,10 @@ public enum Rehearsal {
             guard
                 await step("Plan", {
                     let plan = try session.makePlan()
+                    landings.plan = plan
+                    // From now the real Moon slides a little more than the
+                    // drift measured (2026-11-25: 0.4″/s left).
+                    if residual != (0, 0) { landings.startResidual(residual, at: clock()) }
                     return "\(plan.tiles.count) tiles, \(plan.tiles.filter(\.lit).count) sunlit"
                 })
             else { return Result(scenario: scenario, steps: steps) }
@@ -366,7 +411,7 @@ public enum Rehearsal {
             }
             if tiles > 0, let plan = session.plan {
                 let dir = folder ?? FileManager.default.temporaryDirectory.appendingPathComponent("rehearsal-\(scenario.seed)")
-                _ = await step("Capture \(tiles)", limit: 180 + startAfter + (recentreAtStart && startAfter > 0 ? 400 : 0), {
+                _ = await step("Capture \(tiles)", limit: 180 + 8 * Double(tiles) + startAfter + (recentreAtStart && startAfter > 0 ? 400 : 0), {
                     // Start a while after the plan (2026-11-25: centres 12
                     // and 15 min old at Start put tiles off the limbs).
                     if startAfter > 0 { try await Task.sleep(for: .seconds(startAfter)) }
@@ -374,6 +419,15 @@ public enum Rehearsal {
                     try await session.run(tiles: ids, into: dir)
                     let done = ids.filter { if case .done = session.states[$0] { true } else { false } }.count
                     guard done == ids.count else { throw MosaicError(description: "\(done) of \(ids.count) done") }
+                    let landed = landings.all
+                    if residual != (0, 0), let last = landed.last {
+                        let worst = landed.map(\.off).max() ?? 0
+                        let span = last.at.timeIntervalSince(landed[0].at)
+                        guard worst < 120 else {
+                            throw MosaicError(description: String(format: "%d tiles over %.0f s; the worst landed %.0f″ off (the last %.0f″)", done, span, worst, last.off))
+                        }
+                        return String(format: "%d tiles over %.0f s; the worst landed %.0f″ off, the last %.0f″", done, span, worst, last.off)
+                    }
                     guard startAfter > 0, let first = plan.tiles.first(where: { $0.id == ids.first }) else {
                         return "\(done) tiles"
                     }
@@ -388,6 +442,20 @@ public enum Rehearsal {
                     return String(format: "%d tiles; the first tile's aim lands %.0f″ off after %.0f s", done, off, startAfter)
                 })
                 if folder == nil { try? FileManager.default.removeItem(at: dir) }
+                // The Hold after the capture, back on the centre from the
+                // last tile (2026-11-25: its rate moves ended 90″ and 236″ off).
+                _ = await step("Hold", {
+                    session.aimOffset = SkyOffset(x: 0, y: 0)
+                    let tick = try await session.hold()
+                    try await Task.sleep(for: .seconds(3))
+                    _ = try await session.hold()
+                    let p = camera.pointing
+                    guard hypot(p.x, p.y) < 60 else {
+                        throw MosaicError(description: String(format: "%@; %.0f″ off the centre", "\(tick)", hypot(p.x, p.y)))
+                    }
+                    try? session.mount.stopTracking()
+                    return String(format: "%@; %.0f″ off the centre", "\(tick)", hypot(p.x, p.y))
+                })
             }
         } catch {
             steps.append(Step(name: "Setup", ok: false, seconds: 0, note: "\(error)"))

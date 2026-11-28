@@ -185,3 +185,57 @@ func holdTracksTheMoonWithoutJumping() async throws {
     session.endStep()
     #expect(try mount.status().lastFault == nil)
 }
+
+/// Hold is gentle on the hand controller (2026-11-25: it stopped answering
+/// under the Hold after a capture): nothing is sent while the position
+/// reads are old; a far aim is taken by the motor controllers' gotos, once
+/// a minute at most at the same aim, and a pan's new aim at once.
+@Test(.timeLimit(.minutes(2)))
+func holdWaitsForTheHandControllerAndAimsByGoto() async throws {
+    let site = Site(latitudeDeg: 40, longitudeDeg: -100)
+    let epoch = try moonUp(over: site)
+    let started = Date()
+    let clock: @Sendable () -> Date = {
+        epoch.addingTimeInterval(Date().timeIntervalSince(started))
+    }
+    let mount = try MountSession(port: "simulate", safety: ["max_goto_deg": 1.0])
+    let camera = FakeCamera(width: 640, height: 360, scale: 0.3, rotationDeg: 20)
+    var settings = MosaicSettings(site: site)
+    settings.settleSeconds = 0.3
+    let session = MosaicSession(
+        mount: mount, camera: camera, settings: settings, clock: clock, onEvent: { _ in })
+    for _ in 0..<50 where try mount.status().positionsDeg == nil {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    try await Task.sleep(for: .milliseconds(600))
+    try await session.markHere()
+    let here = try #require(session.here)
+    func offAim() throws -> Double {
+        let p = try #require(try mount.status().positionsDeg)
+        let r = session.relativeMove(
+            from: (here.time, [here.azimuthDeg, here.altitudeDeg]), to: (clock(), p))
+        return hypot(r.x - session.aimOffset.x, r.y - session.aimOffset.y)
+    }
+    #expect(try await session.hold() == .aimed)
+    #expect(try await session.hold() == .tracked)
+    // The reads stop: Hold sends nothing (no track request goes out).
+    try mount.inject(.quiet(seconds: 5))
+    try await Task.sleep(for: .milliseconds(3_500))
+    #expect(try await session.hold() == .waited)
+    try await Task.sleep(for: .milliseconds(300))
+    #expect((try mount.status().trackSentAgeMs ?? 0) > 3_000)
+    try await Task.sleep(for: .milliseconds(2_500))
+    #expect(try await session.hold() == .tracked)
+    // A pan's new aim, far off: gone to by goto at once.
+    session.aimOffset = SkyOffset(x: 400, y: -200)
+    #expect(try await session.hold() == .aimed)
+    let off = try offAim()
+    #expect(off < 40, "\(off)″ off the new aim")
+    // Off again at the same aim within the minute: the correction, no goto.
+    try mount.inject(.runaway(.azimuth, degS: 0.05, seconds: 3))
+    try await Task.sleep(for: .milliseconds(3_500))
+    #expect(try offAim() > 120)
+    #expect(try await session.hold() == .tracked)
+    #expect(try mount.status().lastFault == nil)
+    try mount.stopTracking()
+}

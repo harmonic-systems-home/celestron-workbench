@@ -5,6 +5,7 @@ import MoonMosaicCore
 // camera for many seeded scenarios, one after another, with a JSON record.
 //
 //   swift run -c release MoonMosaicRehearse [first-seed] [count] [--tiles N] [--speed K] [--out file.json] [--keep dir] [--verbose]
+//     [--start-after S] [--no-recentre] [--residual x,y] [--centre-check S]
 //       [--camera 662|482|both] [--start-after S [--no-recentre]]
 //   swift run -c release MoonMosaicRehearse --set phases [--rotations 30,210] [--camera 662|482|both] [--phase "waxing crescent"] ...
 //
@@ -84,6 +85,12 @@ if option("--set") == "phases" {
 if let v = option("--slide")?.split(separator: ",").compactMap({ Double($0) }), v.count == 2 {
     scenarios = scenarios.map { var s = $0; (s.slideX, s.slideY) = (v[0], v[1]); return s }
 }
+// --residual x,y: the real Moon slides this much more (″/s) from the plan on,
+// unseen by the drift measurement (2026-11-25: 0.4″/s).
+let residual: (x: Double, y: Double) = {
+    guard let v = option("--residual")?.split(separator: ",").compactMap({ Double($0) }), v.count == 2 else { return (0, 0) }
+    return (v[0], v[1])
+}()
 print("\(scenarios.count) scenarios.")
 
 let started = Date()
@@ -98,7 +105,8 @@ for s in scenarios {
     let dir = keep?.appendingPathComponent("seed-\(seed)-\(s.camera.rawValue)")
     if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
     let r = await Rehearsal.run(s, speed: speed, limbCheckAfter: option("--limb-check").flatMap(Double.init) ?? 0,
-        startAfter: option("--start-after").flatMap(Double.init) ?? 0, recentreAtStart: !args.contains("--no-recentre"), tiles: tiles, folder: dir, log: { if verbose { print("    \($0)") } })
+        startAfter: option("--start-after").flatMap(Double.init) ?? 0, recentreAtStart: !args.contains("--no-recentre"),
+        residual: residual, centreCheckSeconds: option("--centre-check").flatMap(Double.init), tiles: tiles, folder: dir, log: { if verbose { print("    \($0)") } })
     for step in r.steps {
         print(String(format: "  %@ %-14@ %6.1f s  %@", step.ok ? "ok  " : "FAIL", step.name, step.seconds, step.note ?? ""))
     }

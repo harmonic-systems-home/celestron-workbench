@@ -159,6 +159,8 @@ public final class MountSession: @unchecked Sendable {
         case stall(Bool)
         case overshoot(Double)
         case short(Double)
+        /// No position reads for `seconds`: a hand controller slow to answer.
+        case quiet(seconds: Double)
         case clear
     }
 
@@ -170,6 +172,7 @@ public final class MountSession: @unchecked Sendable {
         case .stall(let on): try command(["op": "sim_fault", "kind": "stall", "value": on ? 1.0 : 0.0])
         case .overshoot(let d): try command(["op": "sim_fault", "kind": "overshoot", "value": d])
         case .short(let d): try command(["op": "sim_fault", "kind": "short", "value": d])
+        case .quiet(let s): try command(["op": "sim_fault", "kind": "quiet", "seconds": s])
         case .clear: try command(["op": "sim_fault", "kind": "clear"])
         }
     }
