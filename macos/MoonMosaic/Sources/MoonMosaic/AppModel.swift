@@ -14,6 +14,13 @@ final class AppModel {
     var longitude: Double { didSet { save() } }
     var focalLengthMm: Double { didSet { save() } }
     var overlap: Double { didSet { save() } }
+    /// The share of each tile's frames saved (the sharpest).
+    var keepFraction: Double {
+        didSet {
+            save()
+            session?.setKeepFraction(keepFraction)
+        }
+    }
     var videoSeconds: Double {
         didSet {
             save()
@@ -314,6 +321,7 @@ final class AppModel {
         focalLengthMm = d["focalLengthMm"] as? Double ?? 2000
         overlap = d["overlap"] as? Double ?? 0.25
         videoSeconds = d["videoSeconds"] as? Double ?? 3
+        keepFraction = d["keepFraction"] as? Double ?? 0.4
         exposureMs = d["exposureMs"] as? Double ?? 2
         gain = d["gain"] as? Int ?? 100
         surveyExposureMs = d["surveyExposureMs"] as? Double ?? 100
@@ -354,7 +362,7 @@ final class AppModel {
     private func save() {
         let d: [String: Any] = [
             "latitude": latitude, "longitude": longitude, "focalLengthMm": focalLengthMm,
-            "overlap": overlap, "videoSeconds": videoSeconds, "exposureMs": exposureMs,
+            "overlap": overlap, "videoSeconds": videoSeconds, "keepFraction": keepFraction, "exposureMs": exposureMs,
             "gain": gain, "surveyExposureMs": surveyExposureMs, "surveyGain": surveyGain,
             "simulate": simulate, "simulatedCamera": simulatedCamera, "setHandController": setHandController, "paletteMode": paletteMode, "folder": folder.path,
             "searchPattern": searchPattern.rawValue, "searchStepDeg": searchStepDeg,
@@ -485,6 +493,7 @@ final class AppModel {
         settings.focalLengthMm = focalLengthMm
         settings.overlap = overlap
         settings.videoSeconds = videoSeconds
+        settings.keepFraction = keepFraction
         settings.exposureUs = Int(exposureMs * 1000)
         settings.gain = gain
         settings.surveyExposureUs = Int(surveyExposureMs * 1000)
@@ -1470,11 +1479,12 @@ final class AppModel {
     }
 
     /// One tile's video: raw 8-bit frames at up to about 80 a second
-    /// (2026-11-19: 231 frames, 479 MB, for 3 s of 1920×1080).
+    /// (2026-11-19: 231 frames, 479 MB, for 3 s of 1920×1080), of which the
+    /// sharpest `keepFraction` are saved.
     private func bytesPerTile() -> Int64 {
         let info = session?.camera.info
         let frame = Int64((info?.width ?? 1920) * (info?.height ?? 1080))
-        return frame * Int64((80 * videoSeconds).rounded(.up)) + 1_000_000
+        return frame * Int64((80 * videoSeconds * keepFraction).rounded(.up)) + 1_000_000
     }
 
     /// The longest video per tile (to 0.5 s, at least 1 s) for which `tiles`
@@ -1486,7 +1496,7 @@ final class AppModel {
         let info = session?.camera.info
         let frame = Double((info?.width ?? 1920) * (info?.height ?? 1080))
         let perTile = Double(free) * 0.9 / Double(tiles) - 1_000_000
-        let seconds = (perTile / (frame * 80) * 2).rounded(.down) / 2
+        let seconds = (perTile / (frame * 80 * keepFraction) * 2).rounded(.down) / 2
         return seconds >= 1 && seconds < videoSeconds ? seconds : nil
     }
 

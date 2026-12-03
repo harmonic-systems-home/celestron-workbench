@@ -83,6 +83,9 @@ def load_session(folder: Path) -> tuple[dict, list[dict]]:
             "id": tid, "file": r["file"], "center": (center["x"], center["y"]),
             "logged": (center["x"], center["y"]), "planned": (p["x"], p["y"]),
             "start": r.get("start", ""),
+            # The app saves only the sharpest frames (since 2026-12-02):
+            # the share of the saved ones that is the recorded's quarter.
+            "share": min(1.0, 0.25 * (r.get("captured") or r.get("frames") or 1) / max(1, r.get("frames") or 1)),
         })
     return plan, tiles
 
@@ -171,8 +174,9 @@ def lit_fraction(img: np.ndarray, top: float) -> float:
     return float((binned > 0.06 * top).mean())
 
 
-def quick_stack(ser: Path) -> np.ndarray:
-    """The sharpest quarter of the frames (at least 5), aligned to the one
+def quick_stack(ser: Path, share: float = 0.25) -> np.ndarray:
+    """The sharpest `share` of the frames (at least 5; the recorded
+    video's quarter when the app saved only the sharpest), aligned to the one
     nearest the video's middle (so the tile stays where the log put it) and
     averaged; a frame whose shift is out of line with the rest (a mismatch)
     is left out. A tile with almost no Moon in it (nothing to align on) is
@@ -181,7 +185,7 @@ def quick_stack(ser: Path) -> np.ndarray:
     top = 255.0 if raw.dtype == np.uint8 else 65535.0
     frames = [luminance(f, color_id) for f in raw]
     scores = np.array([sharpness(f) for f in frames])
-    keep = max(5, round(0.25 * len(frames)))
+    keep = min(len(frames), max(5, round(share * len(frames))))
     best = sorted(np.argsort(scores)[::-1][:keep])
     ref = min(best, key=lambda i: abs(i - (len(frames) - 1) / 2))
     if lit_fraction(frames[ref], top) < 0.02:
@@ -198,12 +202,12 @@ def quick_stack(ser: Path) -> np.ndarray:
     return np.clip(mean / top * 65535, 0, 65535).astype(np.uint16)
 
 
-def pss_stack(pss: str, ser: Path, out: Path) -> bool:
+def pss_stack(pss: str, ser: Path, out: Path, share: float = 0.25) -> bool:
     """Planetary System Stacker in Surface mode; it writes <stem>_pss.tiff,
     or nothing (and still exits 0) when it finds too little to align on."""
     result = ser.with_name(ser.stem + "_pss.tiff")
     subprocess.run(
-        [pss, "-m", "Surface", "--out_format", "tiff", "-s", "25", str(ser)],
+        [pss, "-m", "Surface", "--out_format", "tiff", "-s", str(max(1, min(100, round(share * 100)))), str(ser)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
     )
@@ -753,10 +757,10 @@ def main() -> None:
     for n, tile in enumerate(tiles, 1):
         ser = raw / tile["file"]
         out = work / "stacked" / (Path(tile["file"]).stem + ".tif")
-        if not out.exists() and not (use_pss and pss_stack(pss, ser, out)):
+        if not out.exists() and not (use_pss and pss_stack(pss, ser, out, tile["share"])):
             if use_pss:
                 quick.append(tile["id"])
-            tifffile.imwrite(out, quick_stack(ser), compression="lzw")
+            tifffile.imwrite(out, quick_stack(ser, tile["share"]), compression="lzw")
         stacked.append((tile, out))
         print(f"\r  stacked {n}/{len(tiles)}", end="", flush=True)
     print()

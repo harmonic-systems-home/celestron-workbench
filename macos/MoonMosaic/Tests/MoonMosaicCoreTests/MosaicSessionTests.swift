@@ -79,6 +79,19 @@ func aMosaicRunsOnTheSimulatedMount() async throws {
         }
         #expect(frames > 0)
         #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent(file).path))
+        // Only the sharpest 40% (at least 5) saved, the file whole once the
+        // run is back: its header's count, its size, and the log's numbers.
+        let ser = try Data(contentsOf: folder.appendingPathComponent(file))
+        let count = Int(ser[38..<42].withUnsafeBytes { $0.loadUnaligned(as: Int32.self).littleEndian })
+        #expect(count == frames)
+        #expect(ser.count == 178 + frames * 640 * 360 + frames * 8)
+        let record = try #require(
+            try String(contentsOf: folder.appendingPathComponent(SessionLog.fileName), encoding: .utf8)
+                .split(separator: "\n").compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                .last { $0["type"] as? String == "tile" && $0["id"] as? Int == id })
+        let captured = try #require(record["captured"] as? Int)
+        #expect(record["frames"] as? Int == frames)
+        #expect(frames == MosaicSession.sharpest(Array(repeating: 1, count: captured), fraction: 0.4).count)
         // Where the camera pointed in the middle of the video, against the
         // plan: within a tenth of the frame's short side (the field is
         // 192″ × 108″ here), well inside the 25% overlap.
@@ -184,6 +197,19 @@ func holdTracksTheMoonWithoutJumping() async throws {
     try await session.goToSky(SkyOffset(x: 60, y: 0))
     session.endStep()
     #expect(try mount.status().lastFault == nil)
+}
+
+/// A tile's video saves its sharpest frames, in their order: the share
+/// asked for (rounded up), at least 5, never more than recorded.
+@Test func theSharpestFramesAreKeptInOrder() {
+    let s: [Double] = [3, 9, 1, 7, 5, 8, 2, 6, 4, 10]
+    #expect(MosaicSession.sharpest(s, fraction: 0.5) == [1, 3, 5, 7, 9])
+    #expect(MosaicSession.sharpest(s, fraction: 0.2) == [1, 3, 5, 7, 9])  // at least 5
+    #expect(MosaicSession.sharpest((0..<20).map { Double(($0 * 7) % 20) }, fraction: 0.25) == [5, 8, 11, 14, 17])
+    #expect(MosaicSession.sharpest(s, fraction: 1) == Array(0..<10))
+    #expect(MosaicSession.sharpest([1, 2, 3], fraction: 0.4) == [0, 1, 2])
+    // Ties at the cut: still exactly the number asked for.
+    #expect(MosaicSession.sharpest(Array(repeating: 1, count: 20), fraction: 0.4).count == 8)
 }
 
 /// Hold is gentle on the hand controller (2026-11-25: it stopped answering

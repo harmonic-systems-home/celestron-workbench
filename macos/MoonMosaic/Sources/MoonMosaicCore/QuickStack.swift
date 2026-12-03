@@ -14,7 +14,11 @@ public struct QuickStack: Sendable {
     public var bestSharpness: Double { frames.first?.sharpness ?? 0 }
 
     public mutating func offer(_ frame: Frame) {
-        let s = Self.sharpness(frame)
+        offer(frame, sharpness: Self.sharpness(frame))
+    }
+
+    /// `offer` with the frame's sharpness already measured.
+    public mutating func offer(_ frame: Frame, sharpness s: Double) {
         guard frames.count < keep || s > (frames.last?.sharpness ?? 0) else { return }
         frames.append((s, frame))
         frames.sort { $0.sharpness > $1.sharpness }

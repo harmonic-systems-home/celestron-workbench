@@ -1135,6 +1135,12 @@ struct SettingsView: View {
                     "Video per tile: \(String(format: "%.1f", model.videoSeconds)) s",
                     value: $model.videoSeconds, in: 1...10, step: 0.5)
                 Stepper(
+                    model.keepFraction >= 1
+                        ? "Frames saved: all" : "Frames saved: the sharpest \(Int((model.keepFraction * 100).rounded()))%",
+                    value: $model.keepFraction, in: 0.2...1, step: 0.1)
+                Text("Processing stacks the sharpest quarter of the frames recorded; saving fewer saves disk space (40%: 2.5× less).")
+                    .font(.caption).foregroundStyle(.secondary)
+                Stepper(
                     model.glowArcsec > 0
                         ? String(format: "Glow beyond the limb: %.0f′", model.glowArcsec / 60) : "Glow beyond the limb: none",
                     value: $model.glowArcsec, in: 0...600, step: 60)

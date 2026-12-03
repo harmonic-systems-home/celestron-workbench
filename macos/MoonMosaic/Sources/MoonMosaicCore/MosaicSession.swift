@@ -28,6 +28,12 @@ public struct MosaicSettings: Sendable {
     /// Each tile's video. No tracking runs, and the Moon drifts about 15″ a
     /// second, so keep it short; stacking aligns the frames.
     public var videoSeconds: Double = 3
+    /// The share of each tile's frames saved: the sharpest, in their order
+    /// (1 keeps them all). Processing stacks the sharpest quarter of what
+    /// was recorded, so 0.4 leaves it room and saves 2.5× less (2026-12-02:
+    /// the laptop's 245 GB disk filled; a thumb drive can't keep up with
+    /// 120–160 MB/s).
+    public var keepFraction: Double = 0.4
     public var exposureUs: Int = 2_000
     public var gain: Int = 100
     /// Calibration moves, as a fraction of the frame's shorter side.
@@ -156,6 +162,8 @@ public final class MosaicSession: @unchecked Sendable {
     public internal(set) var centreFixedAt: Date?
     /// When a capture last tried a centre check (session clock).
     var lastCentreCheck: Date?
+    /// The last tile's video, still being written while the mount moves on.
+    private var pendingWrite: (id: Int, task: Task<Void, Error>)?
     /// When Hold last went to its aim by goto (session clock), and that aim.
     var lastHoldAim: (at: Date, aim: SkyOffset)?
     /// When the last app move ended (wall clock), for waits on the tube's
@@ -311,6 +319,9 @@ public final class MosaicSession: @unchecked Sendable {
 
     /// Each tile's video (seconds), from the next tile on.
     public func setVideoSeconds(_ seconds: Double) { settings.videoSeconds = max(0.5, seconds) }
+
+    /// The share of each tile's frames saved, from the next tile on.
+    public func setKeepFraction(_ f: Double) { settings.keepFraction = min(1, max(0.1, f)) }
 
     /// Sun avoidance's minimum separation (degrees).
     public func setSunLimit(_ deg: Double) { settings.minSunSeparationDeg = deg }
@@ -1396,6 +1407,7 @@ public final class MosaicSession: @unchecked Sendable {
             ?? plan.tiles.filter { $0.lit || settings.darkTiles == .include }.map(\.id).filter {
                 if case .done = states[$0] { return false } else { return true }
             }
+        do {
         for (n, id) in ids.enumerated() {
             guard shouldContinue() else { break }
             guard let tile = plan.tiles.first(where: { $0.id == id }) else { continue }
@@ -1417,12 +1429,12 @@ public final class MosaicSession: @unchecked Sendable {
                     }
                 }
                 set(id, .capturing)
-                let r = try await capture(tile, into: folder)
+                let r = try await capture(tile, into: folder, log: log)
                 record {
                     try log.done(
                         id, file: r.file, frames: r.frames, sharpness: r.sharpness, start: r.start,
                         end: r.end, positionDeg: r.position, measured: r.measured,
-                        exposureUs: settings.exposureUs, gain: settings.gain)
+                        exposureUs: settings.exposureUs, gain: settings.gain, captured: r.captured)
                 }
                 set(id, .done(file: r.file, frames: r.frames, sharpness: r.sharpness))
             } catch {
@@ -1430,6 +1442,25 @@ public final class MosaicSession: @unchecked Sendable {
                 set(id, .failed("\(error)"))
                 if try mount.status().state == "FaultLatched" { throw error }
             }
+        }
+        } catch {
+            await finishPendingWrite(log: log)
+            throw error
+        }
+        await finishPendingWrite(log: log)
+    }
+
+    /// Waits for the last tile's video to be on disk. A write that failed
+    /// fails its tile (in the log too: its last record wins).
+    func finishPendingWrite(log: SessionLog) async {
+        guard let p = pendingWrite else { return }
+        pendingWrite = nil
+        do {
+            try await p.task.value
+        } catch {
+            onEvent(.message("Tile \(p.id): its video couldn't be saved (\(error))."))
+            record { try log.failed(p.id, reason: "saving the video: \(error)") }
+            set(p.id, .failed("saving the video: \(error)"))
         }
     }
 
@@ -1476,17 +1507,27 @@ public final class MosaicSession: @unchecked Sendable {
         onEvent(.tile(id, state))
     }
 
-    private func capture(_ tile: Tile, into folder: URL) async throws -> (
+    /// The frames to save of a video with these sharpnesses: the sharpest
+    /// `fraction` (rounded up, at least 5, at most all), as indices in order.
+    public static func sharpest(_ sharpness: [Double], fraction: Double) -> [Int] {
+        let keep = min(sharpness.count, max(5, Int((Double(sharpness.count) * fraction).rounded(.up))))
+        return sharpness.indices.sorted { sharpness[$0] > sharpness[$1] }.prefix(keep).sorted()
+    }
+
+    /// One tile's video: recorded into memory, each frame's sharpness
+    /// measured, then the sharpest `keepFraction` of them (at least 5, in
+    /// their order) written to the SER while the mount moves on to the next
+    /// tile (the one before must be on disk first).
+    private func capture(_ tile: Tile, into folder: URL, log: SessionLog) async throws -> (
         file: String, frames: Int, sharpness: Double, start: Date, end: Date,
-        position: [Double]?, measured: PixelOffset?
+        position: [Double]?, measured: PixelOffset?, captured: Int
     ) {
+        // The last tile's video on disk first: memory for one tile at a time.
+        await finishPendingWrite(log: log)
         try camera.start()
         defer { camera.stop() }
         let name = String(format: "tile-%02d-r%02d-c%02d.ser", tile.id, tile.row, tile.column)
-        let writer = try SerWriter(
-            url: folder.appendingPathComponent(name), width: camera.info.width,
-            height: camera.info.height, colorID: SerWriter.colorID(for: camera.info),
-            instrument: camera.info.name, telescope: "Moon mosaic", start: clock())
+        var recorded: [(frame: Frame, sharpness: Double)] = []
         var stack = QuickStack(keep: 8)
         saving.begin(.product("tile \(tile.id) video"))
         defer { saving.end() }
@@ -1498,16 +1539,32 @@ public final class MosaicSession: @unchecked Sendable {
             guard let frame = try camera.frame(timeoutMs: 500) else { continue }
             last = clock().addingTimeInterval(frame.time.timeIntervalSinceNow)
             if first == nil { first = last }
-            try writer.append(frame)
+            let sharpness = QuickStack.sharpness(frame)
+            recorded.append((frame, sharpness))
             saving.saved(1, purpose: nil)
-            stack.offer(frame)
+            stack.offer(frame, sharpness: sharpness)
             await Task.yield()
         }
-        let frames = writer.frameCount
-        try writer.finish()
-        guard frames > 0, let first else {
+        guard !recorded.isEmpty, let first else {
             throw MosaicError(description: "No frames arrived from the camera.")
         }
+        let captured = recorded.count
+        let kept = Self.sharpest(recorded.map(\.sharpness), fraction: settings.keepFraction).map { recorded[$0].frame }
+        recorded = []
+        let frames = kept.count
+        let url = folder.appendingPathComponent(name)
+        let info = camera.info
+        let start = first
+        pendingWrite = (
+            tile.id,
+            Task.detached(priority: .utility) {
+                let writer = try SerWriter(
+                    url: url, width: info.width, height: info.height, colorID: SerWriter.colorID(for: info),
+                    instrument: info.name, telescope: "Moon mosaic", start: start)
+                for f in kept { try writer.append(f) }
+                try writer.finish()
+            }
+        )
         stacks[tile.id] = stack
         // Untracked, the mount holds still through the video, so one read
         // serves, taken against the Moon midway between the first and last
@@ -1526,7 +1583,7 @@ public final class MosaicSession: @unchecked Sendable {
             let p = calibration.image(for: sky)
             measured = PixelOffset(x: -p.x, y: -p.y)
         }
-        return (name, frames, stack.bestSharpness, first, last, position, measured)
+        return (name, frames, stack.bestSharpness, first, last, position, measured, captured)
     }
 
     // MARK: Diagnostics

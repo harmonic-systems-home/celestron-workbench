@@ -83,6 +83,8 @@ public final class SessionLog {
         /// The camera's exposure and gain for the video (for the report).
         var exposureUs: Int? = nil
         var gain: Int? = nil
+        /// Frames recorded, of which `frames` (the sharpest) were saved.
+        var captured: Int? = nil
     }
 
     public func plan(
@@ -109,13 +111,15 @@ public final class SessionLog {
 
     public func done(
         _ id: Int, file: String, frames: Int, sharpness: Double, start: Date, end: Date,
-        positionDeg: [Double]?, measured: PixelOffset?, exposureUs: Int? = nil, gain: Int? = nil
+        positionDeg: [Double]?, measured: PixelOffset?, exposureUs: Int? = nil, gain: Int? = nil,
+        captured: Int? = nil
     ) throws {
         try append(
             TileRecord(
                 id: id, state: "done", file: file, frames: frames, sharpness: sharpness,
                 reason: nil, start: start, end: end, positionDeg: positionDeg,
-                measured: measured.map { XY(x: $0.x, y: $0.y) }, exposureUs: exposureUs, gain: gain))
+                measured: measured.map { XY(x: $0.x, y: $0.y) }, exposureUs: exposureUs, gain: gain,
+                captured: captured))
     }
 
     public func failed(_ id: Int, reason: String) throws {
