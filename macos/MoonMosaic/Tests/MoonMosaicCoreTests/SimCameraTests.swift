@@ -201,3 +201,31 @@ func movingThePointingMovesTheImageAsTheOpticsSay(diagonal: Bool, barlow: Double
     let moon = c.render(at: Date().addingTimeInterval(1))
     #expect(Blob.looksLikeMoon(Blob.find(moon, thresholdFraction: 0.3), sky: .day))
 }
+
+/// 2026-12-12 (ASI482MC, after dark): a badly defocused crescent, a broad
+/// arc peaking near 36 on a sky of 0–3, was in view at a spiral stop and the
+/// search went past it. It counts as the Moon on a clear night now; the
+/// dark sky alone, hot pixels and all, still doesn't.
+@Test func aDimDefocusedCrescentOnABlackSkyIsTheMoon() {
+    let (w, h) = (1920, 1080)
+    var rng = SystemRandomNumberGenerator()
+    var sky = [UInt8](repeating: 0, count: w * h)
+    for i in sky.indices { sky[i] = UInt8.random(in: 0...3, using: &rng) }
+    for _ in 0..<40 { sky[Int.random(in: 0..<(w * h), using: &rng)] = 200 }
+    var arc = sky
+    // An arc of radius 1300 px centred off the frame's left, 300 px wide.
+    let (cx, cy, r, half) = (-400.0, 1400.0, 1300.0, 150.0)
+    for y in 0..<h {
+        for x in 0..<w {
+            let d = (hypot(Double(x) - cx, Double(y) - cy) - r) / half
+            guard abs(d) < 1 else { continue }
+            let v = 30 * (1 - d * d) * (0.6 + 0.4 * Double(y) / Double(h))
+            arc[y * w + x] = UInt8(min(255, Double(sky[y * w + x]) + v))
+        }
+    }
+    let t = Date()
+    let dark = Blob.find(Frame(width: w, height: h, pixels: sky, time: t), thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)
+    let moon = Blob.find(Frame(width: w, height: h, pixels: arc, time: t), thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)
+    #expect(!Blob.looksLikeMoon(dark, sky: .clearNight))
+    #expect(Blob.looksLikeMoon(moon, sky: .clearNight), "\(String(describing: moon.map { ($0.smoothPeak, $0.litAbove(8)) }))")
+}

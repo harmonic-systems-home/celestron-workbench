@@ -35,6 +35,11 @@ public enum Blob {
         public var histogram: [Int] = []
     }
 
+    /// The searches' `minPeak`: low enough for a dim, out-of-focus Moon on a
+    /// black sky (2026-12-12: peak 36), still above the night's noise (0–3).
+    /// `looksLikeMoon` decides what counts.
+    public static let searchMinPeak = 16
+
     /// The blob above `thresholdFraction` of the peak, or nil if nothing is
     /// bright enough. `minPeak` rejects a frame that is all sky or noise (no
     /// pixel reaches it); `minPixels` rejects a lone hot pixel.
@@ -142,7 +147,11 @@ extension Blob {
         /// pixel counts as lit, and the share of the frame that must be lit.
         public var trigger: (peak: Int, lit: Int, share: Double) {
             switch self {
-            case .clearNight: (40, 20, 0.03)
+            // 2026-12-12: a badly defocused crescent on a black sky (2×2
+            // peak 25, 2.3% of the frame 20 above the sky, 17% 8 above)
+            // failed (40, 20); the night sky read 0–3, so 15 and 8 are far
+            // above its noise.
+            case .clearNight: (15, 8, 0.03)
             case .cloudyNight: (20, 10, 0.03)
             case .day: (15, 10, 0.05)
             }

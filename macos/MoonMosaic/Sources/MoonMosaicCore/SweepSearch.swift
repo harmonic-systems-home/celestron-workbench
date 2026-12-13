@@ -42,7 +42,7 @@ extension MosaicSession {
         // Moon and Orient Camera nothing to follow. A sweep from here crosses
         // it and stops at its middle.
         _ = try? await grabFrame()
-        let inView = (try? await grabFrame()).flatMap { Blob.find($0, thresholdFraction: 0.3) }
+        let inView = (try? await grabFrame()).flatMap { Blob.find($0, thresholdFraction: 0.3, minPeak: Blob.searchMinPeak) }
         if let b = inView, found(b), b.brightFraction < Self.inViewLitFraction {
             onEvent(
                 .message(
@@ -134,6 +134,9 @@ extension MosaicSession {
             let share: Double
             let found: Bool
             let frame: Frame
+            /// The frame's brightest 2×2 mean above its sky: the row's
+            /// brightest frame is kept when nothing passed (2026-12-12).
+            var glow: Int = 0
         }
         /// Sweeps from `a` to `b` at `speed` (sky deg/s). `stop` sees every
         /// sample and ends the line early when it returns true.
@@ -174,9 +177,10 @@ extension MosaicSession {
                     x = wrap180(o.az - home.az) + rAz * ahead
                     y = wrap180(o.alt - home.alt) + rAlt * ahead
                 }
-                let blob = Blob.find(f, thresholdFraction: 0.3)
+                let blob = Blob.find(f, thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)
                 let sample = Sample(
-                    x: x, y: y, share: found(blob) ? (blob?.litAboveSky ?? 0) : 0, found: found(blob), frame: f)
+                    x: x, y: y, share: found(blob) ? (blob?.litAboveSky ?? 0) : 0, found: found(blob), frame: f,
+                    glow: blob.map { $0.smoothPeak - $0.background } ?? 0)
                 samples.append(sample)
                 if Date().timeIntervalSince(lastReport) > 0.15 || sample.found {
                     visited.append([x, y])
@@ -217,7 +221,15 @@ extension MosaicSession {
                 // Off the far side, or a Moon's width beyond the first sight.
                 return past > moonDeg * 1.1 || (past > 0.1 && s.share < 0.3 * top)
             }
-            guard let across = middle(row) else { continue }
+            guard let across = middle(row) else {
+                // Nothing passed: keep the row's brightest frame, so a Moon
+                // the test missed can be seen afterwards (2026-12-12: no
+                // sweep frame was kept, and a dim one went unseen).
+                if let best = row.max(by: { $0.glow < $1.glow }) {
+                    keep([("\(Self.fileStamp(clock()))-sweep-row\(String(format: "%02d", sweeps))-brightest", best.frame)], in: "search")
+                }
+                continue
+            }
             keep([("\(Self.fileStamp(clock()))-sweep-sighting", across.frame)], in: "search")
             onEvent(
                 .message(
@@ -247,7 +259,7 @@ extension MosaicSession {
                 try trackMoon()
                 try await Task.sleep(for: .milliseconds(Int(max(300, settings.settleSeconds * 1000))))
                 let now = try await grabFrame()
-                let b = Blob.find(now, thresholdFraction: 0.3)
+                let b = Blob.find(now, thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)
                 if found(b) {
                     seen = b
                     break

@@ -1579,8 +1579,12 @@ final class AppModel {
         say("Pausing after this tile.")
     }
 
+    /// Stops everything: the mount, a running search (2026-12-12: Stop halted
+    /// the move but the raster went on to its next row) and the capture,
+    /// after this tile.
     func stop() {
         paused.value = true
+        if searching { stopSearch() }
         try? mount?.stop()
         say("Stop.")
     }

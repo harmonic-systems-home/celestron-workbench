@@ -793,7 +793,7 @@ public final class MosaicSession: @unchecked Sendable {
             // the whole lit target (a low fraction of its peak), not just its
             // brightest parts: brightFraction then reads as "how much of the
             // frame is lit".
-            let blob = Blob.find(frame, thresholdFraction: 0.3)
+            let blob = Blob.find(frame, thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)
             history.append(SearchStop(position: pos, blob: blob))
             let dNow = drift(clock())
             visited.append([wrap180(pos[0] - start[0]) - dNow.0, pos[1] - start[1] - dNow.1])
@@ -851,7 +851,7 @@ public final class MosaicSession: @unchecked Sendable {
         }
         onEvent(.message("I see it: going back to where the target was."))
         try await searchGoTo(az: best.position[0], alt: best.position[1])
-        var here = SearchStop(position: try await freshPosition(), blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3))
+        var here = SearchStop(position: try await freshPosition(), blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3, minPeak: Blob.searchMinPeak))
         if here.score < 0.7 * best.score, recent.count >= 2 {
             // Fine scan: three points between each pair of the recent stops,
             // newest first (back the way the mount came).
@@ -866,12 +866,12 @@ public final class MosaicSession: @unchecked Sendable {
                     candidates.append(
                         SearchStop(
                             position: try await freshPosition(),
-                            blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3)))
+                            blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3, minPeak: Blob.searchMinPeak)))
                 }
             }
             if let top = candidates.max(by: { $0.score < $1.score }) {
                 try await searchGoTo(az: top.position[0], alt: top.position[1])
-                here = SearchStop(position: try await freshPosition(), blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3))
+                here = SearchStop(position: try await freshPosition(), blob: Blob.find(try await grabFrame(), thresholdFraction: 0.3, minPeak: Blob.searchMinPeak))
             }
         }
         guard let blob = here.blob else {
