@@ -182,6 +182,11 @@ def moon(t: dt.datetime) -> dict | None:
     from astropy.utils import iers
 
     iers.conf.auto_download = False
+    # The bundled Earth-rotation table's predictions run out a month or so
+    # after astropy's release, and astropy then refuses (2026-12-15: no
+    # report). A second of UT1 moves the Moon a fraction of an arcsecond;
+    # the report gives degrees.
+    iers.conf.auto_max_age = None
     warnings.filterwarnings("ignore")
     loc = EarthLocation(lat=s["latitude"] * u.deg, lon=s["longitude"] * u.deg)
     tt = Time(t)

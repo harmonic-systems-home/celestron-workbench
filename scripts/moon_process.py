@@ -293,6 +293,11 @@ def masked_ncc_map(a, ma, b, mb, min_share: float) -> np.ndarray:
     return out
 
 
+# How far (full-resolution pixels) a pair's match may be from the shift the
+# log gives: about 120″ on the ASI482MC, 60″ on the ASI662MC.
+LOG_WINDOW_PX = 200
+
+
 def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[dict[int, tuple[float, float]], int]:
     """Where each tile really was, from the images alone: every pair of tiles
     is correlated at every shift (counting only their overlap), the best
@@ -336,6 +341,15 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
             # Two tiles on one spot match on the sensor's fixed pattern alone:
             # not near zero shift.
             m[:6, :6] = m[:6, -6:] = m[-6:, :6] = m[-6:, -6:] = -1
+            # Only shifts near the log's: since the tracking and the goto-
+            # measured scale (2026-11-26) the log is right to about a minute
+            # of arc. Searched everywhere, a crescent's limb and craters
+            # matched falsely up to ~950″ away and scrambled both
+            # 2026-12-15 runs, whose logged places alone made a clean Moon.
+            sy_ = np.arange(m.shape[0]); sy_ = np.where(sy_ > m.shape[0] // 2, sy_ - m.shape[0], sy_)
+            sx_ = np.arange(m.shape[1]); sx_ = np.where(sx_ > m.shape[1] // 2, sx_ - m.shape[1], sx_)
+            near = (np.abs(sy_[:, None] * step - ly) <= LOG_WINDOW_PX) & (np.abs(sx_[None, :] * step - lx) <= LOG_WINDOW_PX)
+            m = np.where(near, m, -1)
             y, x = np.unravel_index(np.argmax(m), m.shape)
             if m[y, x] < 0.5:
                 continue
