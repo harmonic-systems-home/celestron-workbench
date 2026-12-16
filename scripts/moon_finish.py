@@ -248,10 +248,64 @@ def tidy(folder: Path) -> Path:
     return folder
 
 
+# The JPEG's tone curve: y = log(1 + k·x) / log(1 + k) on the Moon's range,
+# black at the sky, white at the brightest 0.05% of the Moon. The stitch
+# leaves the brightest crater at about 60% of full scale and the maria near
+# 15%, so the plain JPEG looked dim; k = 3 lifts the maria about 1.8× and
+# keeps the highlights, close to what Apple Photos' Brilliance 0.96,
+# Brightness 0.30, Contrast −0.15 did by hand to the 2026-12-15 crescent.
+TONE_K = 3.0
+JPEG_QUALITY = 95
+
+
+def note_finish(folder: Path, **kw) -> None:
+    """processing/finish.json: what the finishing steps did to the image,
+    for the report."""
+    p = folder / "processing" / "finish.json"
+    d = json.loads(p.read_text()) if p.exists() else {}
+    d.update(kw)
+    p.parent.mkdir(exist_ok=True)
+    p.write_text(json.dumps(d, indent=1) + "\n")
+
+
+def flatten_tiff(src: Path) -> None:
+    """The mosaic TIFF without its alpha: what no tile covered becomes the
+    sky's own level (the darkest tenth of the covered pixels, the band of
+    real sky the stitch keeps round the Moon). Apple Photos and Preview
+    showed the transparent area grey (2026-12-15). Still 16 bits and linear,
+    for editing by hand."""
+    import numpy as np
+    import tifffile
+
+    with tifffile.TiffFile(src) as t:
+        if t.pages[0].extrasamples is None or len(t.pages[0].extrasamples) == 0:
+            return
+    a = tifffile.imread(src)
+    if a.ndim != 3 or a.shape[-1] not in (2, 4):
+        return
+    top = 65535.0 if a.dtype == np.uint16 else 255.0
+    a = a.astype(np.float32)
+    rgb, alpha = a[..., :-1], a[..., -1:] / top
+    covered = alpha[..., 0] > 0.99
+    lum = rgb.mean(axis=-1)
+    if covered.any():
+        dark = covered & (lum <= np.percentile(lum[covered], 10))
+        sky = np.median(rgb[dark], axis=0)
+    else:
+        sky = np.zeros(rgb.shape[-1])
+    out = (rgb * alpha + sky * (1 - alpha)).round().clip(0, top).astype(np.uint16 if top > 255 else np.uint8)
+    grey = out.shape[-1] == 1
+    tifffile.imwrite(src, out[..., 0] if grey else out,
+                     photometric="minisblack" if grey else "rgb", compression="lzw")
+    note_finish(src.parent, flattened_sky=[round(float(v)) for v in sky], bits=16 if top > 255 else 8)
+    print(f"{src.parent.name}: {src.name} flattened onto the sky's level.")
+
+
 def make_jpeg(folder: Path) -> Path | None:
-    """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): flattened onto
-    the sky's own colour (2026-11-25_20-03: corners no tile covered showed
-    as black blocks against the grey sky), 8 bits. No Orientation tag (2026-11-18: one made viewers turn it)."""
+    """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): greyscale,
+    stretched by TONE_K, quality 95. No Orientation tag (2026-11-18: one
+    made viewers turn it). The colour camera adds only noise in colour, so
+    it is luminance alone."""
     src = folder / f"Moon_{base_name(folder)}.tif"
     if not src.exists():
         pngs = sorted(folder.glob("Moon_*.png"), key=lambda p: p.stat().st_mtime)
@@ -259,6 +313,8 @@ def make_jpeg(folder: Path) -> Path | None:
             return None
         src = pngs[-1]
     out = src.with_suffix(".jpg")
+    if src.suffix == ".tif":
+        flatten_tiff(src)
     if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
         return out
     import numpy as np
@@ -268,30 +324,20 @@ def make_jpeg(folder: Path) -> Path | None:
         import tifffile
 
         a = tifffile.imread(src).astype(np.float32)
-        top = 65535.0 if a.max() > 255 else 255.0
         if a.ndim == 2:
             a = a[..., None]
-        grey = a.shape[-1] in (1, 2)
-        rgb = np.repeat(a[..., :1], 3, -1) if grey else a[..., :3]
-        if a.shape[-1] in (2, 4):
-            alpha = a[..., -1:] / top
-            # The sky: the darkest tenth of the covered pixels (the band of
-            # real sky the stitch keeps round the Moon). "Below 10% of full
-            # scale" took in the terminator and maria too, and on the
-            # 2026-12-15 crescent filled the sky grey (8 of 255) round a
-            # black band at the limb, like a marker outline.
-            covered = alpha[..., 0] > 0.99
-            lum = rgb.mean(axis=-1)
-            if covered.any():
-                dark = covered & (lum <= np.percentile(lum[covered], 10))
-                sky = np.median(rgb[dark], axis=0)
-            else:
-                sky = np.zeros(3)
-            rgb = rgb * alpha + sky * (1 - alpha)
-        img = Image.fromarray((rgb / top * 255).clip(0, 255).astype(np.uint8))
+        lum = a[..., 0] if a.shape[-1] == 1 else a[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     else:
-        img = Image.open(src).convert("RGB")
-    img.save(out, quality=92)
+        lum = np.asarray(Image.open(src).convert("L"), np.float32)
+    black = np.percentile(lum, 5)
+    lit = lum[lum > black + 0.1 * (lum.max() - black)]
+    white = np.percentile(lit, 99.95) if lit.size else lum.max()
+    x = np.clip((lum - black) / max(white - black, 1.0), 0, None)
+    y = np.log1p(TONE_K * x) / np.log1p(TONE_K)
+    Image.fromarray((y.clip(0, 1) * 255 + 0.5).astype(np.uint8), "L").save(out, quality=JPEG_QUALITY)
+    top = 65535.0 if lum.max() > 255 else 255.0
+    note_finish(folder, jpeg={"black": round(float(black)), "white": round(float(white)), "full_scale": int(top),
+                              "tone_k": TONE_K, "quality": JPEG_QUALITY, "greyscale": True})
     print(f"{folder.name}: wrote {out.name}.")
     return out
 
@@ -323,6 +369,10 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
     sj = folder / "processing" / "stitch.json"
     if sj.exists():
         stitch = json.loads(sj.read_text())
+    fin = {}
+    fj = folder / "processing" / "finish.json"
+    if fj.exists():
+        fin = json.loads(fj.read_text())
     offs = {}
     pc = folder / "processing" / "placement.csv"
     if pc.exists():
@@ -386,7 +436,7 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             im = Image.open(jpeg)
             im.thumbnail((900, 900))
             ax = fig.add_axes([0.07, 0.69, 0.27, 0.21])
-            ax.imshow(im)
+            ax.imshow(im, cmap="gray", vmin=0, vmax=255)  # greyscale: not matplotlib's green-yellow default
             ax.axis("off")
             ax.set_title("final mosaic", fontsize=8.5, color="#555")
         dwarf = sorted(folder.glob("DWARF_*.jpg"))
@@ -424,12 +474,8 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
              if run.get("fps") else "?"),
             ("Moon Mosaic", (commit_line(run["version"]) or run["version"]) + (" (estimated)" if run["version_estimated"] else "")),
         ])
+        y = section(fig, y, "Telescope & Optics", optics_lines(equipment, cam, run, plan))
         if plan:
-            c = plan["calibration"]
-            y = section(fig, y, "Optics", [
-                ("Image scale", f"{c['arcsecPerPixel']:.4f} arcsec/px  (Orient Camera)"),
-                ("Field rotation", f"{c['rotationDeg']:.2f}°  ·  {'mirrored (a diagonal)' if c['a'] * c['d'] - c['b'] * c['c'] > 0 else 'direct'}"),
-            ])
             y = section(fig, y, "Mosaic", [
                 ("Tiles", f"{plan and len(plan['tiles'])} planned · {run['tiles_captured']} captured"
                  + (f" · {len(run['failed'])} failed ({', '.join(map(str, run['failed']))})" if run.get("failed") else "")),
@@ -466,6 +512,8 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             y = section(fig, y, "Processing", pl)
         else:
             y = section(fig, y, "Processing", [("Stitch", "not stitched")])
+        if fin.get("jpeg") or fin.get("flattened_sky"):
+            y = section(fig, y, "Finishing (TIFF and JPEG)", finishing_lines(fin))
         q = exposure_quality(folder)
         if q:
             y = section(fig, y, "Image & Exposure Quality", q)
@@ -492,6 +540,67 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
     marker.parent.mkdir(exist_ok=True)
     marker.write_text("report.pdf is remade by moon_finish.py\n")
     print(f"{folder.name}: wrote report.pdf.")
+
+
+def optics_lines(equipment: dict, cam: str, run: dict, plan: dict | None) -> list[tuple[str, str]]:
+    """The telescope (from Run log.json's equipment: Moon Mosaic doesn't
+    record it) and what Orient Camera measured. The measured scale against
+    the camera's pixels gives the working focal length, so a Barlow or
+    reducer shows even though nobody logs one."""
+    scope = equipment.get("telescope", {})
+    lines = []
+    if scope:
+        lines.append(("Telescope", scope.get("name", "?")))
+        if scope.get("aperture_mm"):
+            lines.append(("Aperture / focal length", f"{scope['aperture_mm']} mm  /  {scope['focal_length_mm']} mm  ({scope.get('focal_ratio', '')})"))
+        if scope.get("mount"):
+            lines.append(("Mount", scope["mount"]))
+    else:
+        lines.append(("Telescope", "not recorded: add \"telescope\" to equipment in Run log.json"))
+    if not plan:
+        return lines
+    c = plan["calibration"]
+    s = c["arcsecPerPixel"]
+    lines.append(("Image scale", f"{s:.4f} arcsec/px  (Orient Camera)"))
+    px = equipment.get(cam, {}).get("pixel_um")
+    if px:
+        efl = px * 206.265 / s
+        native = scope.get("focal_length_mm")
+        if native:
+            r = efl / native
+            what = ("native: no Barlow or reducer" if abs(r - 1) < 0.08
+                    else f"×{r:.2f} the native: a {'Barlow' if r > 1 else 'reducer'}?")
+            lines.append(("Working focal length", f"{efl:.0f} mm  ({what}; from {px:g} µm pixels)"))
+        else:
+            lines.append(("Working focal length", f"{efl:.0f} mm  (from {px:g} µm pixels)"))
+    if run.get("frame"):
+        w, h = run["frame"][:2]
+        lines.append(("Field of view", f"{w * s / 60:.1f}′ × {h * s / 60:.1f}′ per frame"))
+    lines.append(("Field rotation", f"{c['rotationDeg']:.2f}°  ·  "
+                  f"{'mirrored (a star diagonal)' if c['a'] * c['d'] - c['b'] * c['c'] > 0 else 'not mirrored (straight through)'}"))
+    return lines
+
+
+def finishing_lines(fin: dict) -> list[tuple[str, str]]:
+    """The report's account of flattening the TIFF and toning the JPEG."""
+    import math
+
+    lines = []
+    if fin.get("flattened_sky"):
+        lines.append(("TIFF", f"{fin.get('bits', 16)} bits, linear (no tone change); what no tile covered filled "
+                      f"with the sky's own level ({' / '.join(map(str, fin['flattened_sky']))}), not transparent"))
+    j = fin.get("jpeg")
+    if j:
+        top, k = j["full_scale"], j["tone_k"]
+        lift = math.log1p(k * 0.15) / math.log1p(k) / 0.15
+        lines += [
+            ("JPEG", f"greyscale (luminance), 8 bits, quality {j['quality']}, toned from the 16-bit TIFF"),
+            ("Black point", f"{j['black']} of {top} ({j['black'] / top:.1%}): the sky"),
+            ("White point", f"{j['white']} of {top} ({j['white'] / top:.0%}): the brightest 0.05% of the Moon"),
+            ("Tone curve", f"y = ln(1 + {k:g}x) / ln(1 + {k:g}); mid-greys at 15% raised ×{lift:.1f}, highlights kept"),
+            ("", "Close to Apple Photos' Brilliance 0.96, Brightness 0.30, Contrast −0.15, Black & White"),
+        ]
+    return lines
 
 
 def moon_crop(path: Path):
