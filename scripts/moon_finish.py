@@ -275,10 +275,18 @@ def make_jpeg(folder: Path) -> Path | None:
         rgb = np.repeat(a[..., :1], 3, -1) if grey else a[..., :3]
         if a.shape[-1] in (2, 4):
             alpha = a[..., -1:] / top
-            # The sky: covered pixels well below the Moon's brightness.
+            # The sky: the darkest tenth of the covered pixels (the band of
+            # real sky the stitch keeps round the Moon). "Below 10% of full
+            # scale" took in the terminator and maria too, and on the
+            # 2026-12-15 crescent filled the sky grey (8 of 255) round a
+            # black band at the limb, like a marker outline.
             covered = alpha[..., 0] > 0.99
-            dim = rgb.mean(axis=-1) < 0.1 * top
-            sky = np.median(rgb[covered & dim], axis=0) if (covered & dim).any() else np.zeros(3)
+            lum = rgb.mean(axis=-1)
+            if covered.any():
+                dark = covered & (lum <= np.percentile(lum[covered], 10))
+                sky = np.median(rgb[dark], axis=0)
+            else:
+                sky = np.zeros(3)
             rgb = rgb * alpha + sky * (1 - alpha)
         img = Image.fromarray((rgb / top * 255).clip(0, 255).astype(np.uint8))
     else:
