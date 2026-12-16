@@ -232,9 +232,9 @@ private func moonAt(
 /// A Moon bigger than the frame, its limb just inside the frame's right edge
 /// at the start: the first frame is only a sliver. The scale matches the
 /// session's focal-length guess (0.3″/px), as on the real rig.
-private func sliverSetup(mirrored: Bool) async throws -> (FakeCamera, MountSession, MosaicSession) {
+private func sliverSetup(mirrored: Bool, rotationDeg: Double = 0) async throws -> (FakeCamera, MountSession, MosaicSession) {
     let camera = FakeCamera(
-        width: 640, height: 360, scale: 0.3, rotationDeg: 0, moonRadiusArcsec: 300,
+        width: 640, height: 360, scale: 0.3, rotationDeg: rotationDeg, moonRadiusArcsec: 300,
         mirrored: mirrored)
     let (mount, session) = try await simulatedSession(camera)
     let start = try #require(try mount.status().positionsDeg)
@@ -288,4 +288,19 @@ func convergingLearnsAMirroredImage() async throws {
     let p = camera.pointing
     #expect(hypot(p.x, p.y) < 300 - 50, "ends at \(p)")
     #expect(session.searchOrientation == .mirroredLeftRight)
+}
+
+
+/// 2026-12-15: the camera sat about a quarter turn round in the diagonal, so
+/// no flip of the guess fitted and every converge step lost ground. The
+/// quarter turns are tried too, and the search still ends on the disk.
+@Test(.timeLimit(.minutes(4)))
+func convergingLearnsAQuarterTurnedImage() async throws {
+    let (camera, _, session) = try await sliverSetup(mirrored: false, rotationDeg: 90)
+
+    let outcome = try await session.searchSpiral(
+        stepDeg: 0.05, reachDeg: 0.1, converge: MosaicSession.Converge(), found: appFound)
+    #expect(outcome.converged)
+    let p = camera.pointing
+    #expect(hypot(p.x, p.y) < 300 - 50, "ends at \(p)")
 }

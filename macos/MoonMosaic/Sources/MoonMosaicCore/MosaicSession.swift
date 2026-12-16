@@ -266,6 +266,10 @@ public final class MosaicSession: @unchecked Sendable {
     public var imageMap: CameraCalibration {
         if let calibration { return calibration }
         let (f, s) = (searchOrientation.flips, scaleGuess)
+        // sky = (p.x·s, −p.y·s) with p = apply(image); inverted.
+        if searchOrientation.swapsAxes {
+            return CameraCalibration(a: 0, b: -f.y / s, c: f.x / s, d: 0)
+        }
         return CameraCalibration(a: f.x / s, b: 0, c: 0, d: -f.y / s)
     }
 
@@ -663,7 +667,7 @@ public final class MosaicSession: @unchecked Sendable {
         /// At most this many steps, each at most `maxStepFrames` of the
         /// frame's short side, and never further than `maxTravelDeg` (sky)
         /// from the sighting.
-        public var maxSteps: Int = 12
+        public var maxSteps: Int = 24
         public var maxStepFrames: Double = 1.0
         /// Each step moves at least this much of the short side. Near the
         /// limb the lit centroid sits close to the centre, so a step to it
@@ -923,6 +927,25 @@ public final class MosaicSession: @unchecked Sendable {
         let alt = { [mount] (p: [Double]) in (try? mount.status())?.altitudeDeg ?? p[1] }
         let lit = { (f: Frame) in Blob.find(f, thresholdFraction: c.litThresholdFraction) }
         var blob = lit(try await grabFrame()) ?? sighting
+        // When `blob` was seen. The Moon moves ~15″/s across the sky; each
+        // step (and each step back) aims where it has gone since then
+        // (2026-12-15: steps of a few seconds each, aimed at fixed axis
+        // angles, left the Moon creeping 100–150 px a step across the frame,
+        // so every step "lost ground").
+        var seenAt = clock()
+        func moonMoved(since t: Date) -> (az: Double, alt: Double) {
+            guard searchFollowsMoon else { return (0, 0) }
+            let (a, b) = (modelMoon(at: t), modelMoon(at: clock()))
+            return (wrap180(b.az - a.az), b.alt - a.alt)
+        }
+        /// A goto to `aim` (axis degrees at `seenAt`), then a short second
+        /// one for the Moon's motion during the first.
+        func gotoOnMoon(_ aim: (az: Double, alt: Double)) async throws {
+            var d = moonMoved(since: seenAt)
+            try await searchGoTo(az: aim.az + d.az, alt: aim.alt + d.alt)
+            d = moonMoved(since: seenAt)
+            try await searchGoTo(az: aim.az + d.az, alt: aim.alt + d.alt)
+        }
         var steps = 0
         var orientation = calibration == nil ? searchOrientation : .asGuessed
         var failures = 0
@@ -947,9 +970,10 @@ public final class MosaicSession: @unchecked Sendable {
                 onEvent(.message(String(format: "Converge: stopped at the %.1f° travel limit.", c.maxTravelDeg)))
                 break
             }
-            try await searchGoTo(az: target.az, alt: target.alt)
+            try await gotoOnMoon(target)
             steps += 1
             let stepFrame = try await grabFrame()
+            let stepSeen = clock()
             let next = lit(stepFrame)
             keep([("\(Self.fileStamp(clock()))-converge\(String(format: "%02d", steps))", stepFrame)], in: "search")
             note(
@@ -967,14 +991,18 @@ public final class MosaicSession: @unchecked Sendable {
                 } ?? false
             if gained, let next {
                 blob = next
+                seenAt = stepSeen
                 failures = 0
                 continue
             }
             // Lost ground: back to where this step began, next orientation.
             failures += 1
-            try await searchGoTo(az: before[0], alt: before[1])
+            try await gotoOnMoon((before[0], before[1]))
             steps += 1
-            if let again = lit(try await grabFrame()) { blob = again }
+            if let again = lit(try await grabFrame()) {
+                blob = again
+                seenAt = clock()
+            }
             if calibration == nil {
                 orientation = orientation.next
                 onEvent(.message("Converge: that step lost ground; trying the image \(orientation.label)."))
@@ -1004,8 +1032,7 @@ public final class MosaicSession: @unchecked Sendable {
     /// `orientation`'s flips applied first.
     private func sky(for px: PixelOffset, _ orientation: SearchOrientation) -> SkyOffset {
         if let calibration { return calibration.sky(for: px) }
-        let f = orientation.flips
-        let p = PixelOffset(x: f.x * px.x, y: f.y * px.y)
+        let p = orientation.apply(px)
         return SkyOffset(x: p.x * scaleGuess, y: -p.y * scaleGuess)
     }
 
@@ -2052,15 +2079,35 @@ func wrap180(_ d: Double) -> Double {
 /// turned 180°.
 public enum SearchOrientation: Sendable, CaseIterable, Equatable {
     case asGuessed, mirroredLeftRight, mirroredTopBottom, turned180
+    /// A quarter turn, with or without a mirror (2026-12-15: the camera sat
+    /// about 90° round in the diagonal; no flip fitted, and every converge
+    /// step lost ground).
+    case turned90, turned270, transposed, antiTransposed
 
-    /// Signs applied to the image offset's x and y before the guess.
+    /// Whether the image's x and y swap before the flips.
+    var swapsAxes: Bool {
+        switch self {
+        case .turned90, .turned270, .transposed, .antiTransposed: true
+        default: false
+        }
+    }
+
+    /// Signs applied to the image offset's x and y (after any swap) before
+    /// the guess.
     var flips: (x: Double, y: Double) {
         switch self {
-        case .asGuessed: (1, 1)
-        case .mirroredLeftRight: (-1, 1)
-        case .mirroredTopBottom: (1, -1)
-        case .turned180: (-1, -1)
+        case .asGuessed, .transposed: (1, 1)
+        case .mirroredLeftRight, .turned90: (-1, 1)
+        case .mirroredTopBottom, .turned270: (1, -1)
+        case .turned180, .antiTransposed: (-1, -1)
         }
+    }
+
+    /// The image offset as the guess reads it: swapped, then flipped.
+    func apply(_ px: PixelOffset) -> PixelOffset {
+        let f = flips
+        let (x, y) = swapsAxes ? (px.y, px.x) : (px.x, px.y)
+        return PixelOffset(x: f.x * x, y: f.y * y)
     }
 
     var next: SearchOrientation {
@@ -2074,6 +2121,10 @@ public enum SearchOrientation: Sendable, CaseIterable, Equatable {
         case .mirroredLeftRight: "mirrored left-right"
         case .mirroredTopBottom: "mirrored top-bottom"
         case .turned180: "turned 180°"
+        case .turned90: "turned 90°"
+        case .turned270: "turned 270°"
+        case .transposed: "turned 90° and mirrored"
+        case .antiTransposed: "turned 270° and mirrored"
         }
     }
 }
