@@ -649,6 +649,17 @@ public final class MosaicSession: @unchecked Sendable {
         /// `centredFraction` of the frame's short side from the centre.
         public var centredOnDiskFraction: Double = 0.5
         public var centredFraction: Double = 0.1
+        /// …or at this fraction wherever the centroid is: well onto the lit
+        /// Moon (a limb sliver or glow is ≤ ~20%), and as much as a
+        /// crescent allows. 2026-12-15, a 6-day crescent on the ASI482MC:
+        /// the lit band was about the frame's height, every frame along it
+        /// read 0.6–0.7 with the centroid 200–300 px off, and the search
+        /// gave up on a Moon in plain view. Find centre does the rest.
+        public var litPartFraction: Double = 0.55
+        /// A step that brings the centroid closer still counts as a gain
+        /// when the lit share drops by no more than this (2026-12-15: 0.66
+        /// → 0.63 with the centroid 114 px closer was called a loss).
+        public var gainTolerance: Double = 0.05
         /// At most this many steps, each at most `maxStepFrames` of the
         /// frame's short side, and never further than `maxTravelDeg` (sky)
         /// from the sighting.
@@ -905,6 +916,7 @@ public final class MosaicSession: @unchecked Sendable {
         func distance(_ b: Blob.Found) -> Double { hypot(b.offsetFromCentre.x, b.offsetFromCentre.y) }
         func onDisk(_ b: Blob.Found) -> Bool {
             b.brightFraction >= c.onDiskFraction
+                || b.brightFraction >= c.litPartFraction
                 || (b.brightFraction >= c.centredOnDiskFraction && distance(b) <= c.centredFraction * short)
         }
         let origin = try await freshPosition()
@@ -950,7 +962,7 @@ public final class MosaicSession: @unchecked Sendable {
             let gained =
                 next.map {
                     $0.brightFraction > blob.brightFraction + 0.02
-                        || ($0.brightFraction >= blob.brightFraction - 0.02
+                        || ($0.brightFraction >= blob.brightFraction - c.gainTolerance
                             && distance($0) < distance(blob) - 0.05 * short)
                 } ?? false
             if gained, let next {
