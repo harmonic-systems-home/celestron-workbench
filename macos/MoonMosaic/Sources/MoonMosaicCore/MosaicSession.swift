@@ -268,9 +268,11 @@ public final class MosaicSession: @unchecked Sendable {
     public var imageMap: CameraCalibration {
         if let calibration { return calibration }
         if let priorCalibration { return priorCalibration }
-        // sky = (p.x·s, −p.y·s), inverted: the camera square to the sky.
+        // The camera square to the sky, as a calibration would read it: a
+        // move right (azimuth) shifts the image left, a move up shifts it down
+        // (rows count down), so the point at pixel p is at (p.x·s, −p.y·s).
         let s = scaleGuess
-        return CameraCalibration(a: 1 / s, b: 0, c: 0, d: -1 / s)
+        return CameraCalibration(a: -1 / s, b: 0, c: 0, d: 1 / s)
     }
 
     /// Where the mount's `axes` (azimuth, altitude axis degrees) point at
@@ -845,13 +847,16 @@ public final class MosaicSession: @unchecked Sendable {
         return SearchOutcome(found: true, atAzAltDeg: here.position, blob: blob, stops: stops)
     }
 
-    /// Sky offset for an image offset: calibrated, remembered from an
-    /// earlier night, or the guess (camera square to the sky, x right →
-    /// azimuth, y down → lower altitude).
+    /// Where on the sky, from the frame's centre, the point at this image
+    /// offset is: the pointing move that brings it to the centre. Calibrated,
+    /// remembered from an earlier night, or the guess (camera square to the
+    /// sky, x right → azimuth, y down → lower altitude). The calibration maps
+    /// a pointing move to the image's shift, which is against the move, so
+    /// the point at `px` is at `sky(for: −px)` (as the plan's tiles are).
+    /// Until 2026-12-16 the calibrated paths used `+px`: the pan arrows and
+    /// click-to-recentre went the wrong way once the camera was oriented.
     private func sky(for px: PixelOffset) -> SkyOffset {
-        if let calibration { return calibration.sky(for: px) }
-        if let priorCalibration { return priorCalibration.sky(for: px) }
-        return SkyOffset(x: px.x * scaleGuess, y: -px.y * scaleGuess)
+        imageMap.sky(for: PixelOffset(x: -px.x, y: -px.y))
     }
 
     /// Slews so the point at `pixelOffset` from the frame's centre comes to

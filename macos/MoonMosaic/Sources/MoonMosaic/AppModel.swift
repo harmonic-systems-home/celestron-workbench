@@ -1845,11 +1845,12 @@ final class AppModel {
             let imageMap = session.imageMap
             return [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map { u, v in
                 // The point at pixel (u, v) of a frame aimed at s: on the sky
-                // it is s + M⁻¹(u, v); the plan's pixels have the opposite
-                // sign, so once oriented the frame is square, top left first.
+                // it is s − M⁻¹(u, v) (the image moves against the pointing),
+                // top left first. The map is the guess, last night's or
+                // tonight's orientation, all read the same way since
+                // 2026-12-16.
                 let d = imageMap.sky(for: PixelOffset(x: u, y: v))
-                let sign = session.calibration == nil ? 1.0 : -1.0
-                return px(SkyOffset(x: s.x + sign * d.x, y: s.y + sign * d.y))
+                return px(SkyOffset(x: s.x - d.x, y: s.y - d.y))
             }
         }
         let frameNow =

@@ -218,6 +218,47 @@ func recentreSlewsTheClickedPointTowardTheCentre() async throws {
     #expect(try mount.status().state == "ConnectedReadOnly")
 }
 
+/// Once oriented, click-to-recentre and the pan arrows still bring the
+/// point to the centre (2026-12-16: they went the wrong way). The camera
+/// square to the sky as Orient Camera measures it: a move right shifts the
+/// image left, a move up shifts it down.
+@Test(.timeLimit(.minutes(2)))
+func recentreGoesTheRightWayOnceOriented() async throws {
+    let camera = FakeCamera(width: 320, height: 240, scale: 1.0, moonRadiusArcsec: 200)
+    let (mount, session) = try await simulatedSession(camera)
+    let s = 206.265 * camera.info.pixelSizeUm / 2000
+    session.calibration = CameraCalibration(a: -1 / s, b: 0, c: 0, d: 1 / s)
+    let p0 = try #require(try mount.status().positionsDeg)
+    let o0 = session.offset(of: p0, at: Date())
+    try await session.recentre(pixelOffset: PixelOffset(x: 0, y: 200))
+    let p1 = try await session.freshPosition()
+    let o1 = session.offset(of: p1, at: Date())
+    defer { try? mount.stopTracking() }
+    let altDelta = wrap180(o1.alt - o0.alt)
+    #expect(altDelta < 0, "a point below the centre: the tube goes down (delta \(altDelta))")
+    #expect(abs(altDelta + 200 * s / 3600) < 0.005)
+}
+
+/// The pan's sky offset for a point is where the plan puts a tile centred
+/// on it, for a camera turned and mirrored.
+@Test func panAgreesWithThePlanForAnyOrientation() async throws {
+    let camera = FakeCamera(width: 320, height: 240, scale: 1.0, moonRadiusArcsec: 200)
+    let (_, session) = try await simulatedSession(camera)
+    for m in [
+        CameraCalibration(a: -1, b: 0, c: 0, d: 1), CameraCalibration(a: 0.3, b: 1.7, c: 1.7, d: -0.3),
+        CameraCalibration(a: -0.29, b: 1.69, c: -1.69, d: -0.29),
+    ] {
+        session.calibration = m
+        let c = PixelOffset(x: 120, y: -45)
+        let pan = session.panSky(for: c)
+        let tile = m.sky(for: PixelOffset(x: -c.x, y: -c.y))
+        #expect(abs(pan.x - tile.x) < 1e-9 && abs(pan.y - tile.y) < 1e-9)
+        // And the point really is there: it shows at −M·(its sky offset).
+        let back = m.image(for: pan)
+        #expect(abs(-back.x - c.x) < 1e-9 && abs(-back.y - c.y) < 1e-9)
+    }
+}
+
 // MARK: Converging onto the disk (track 2, 2c)
 
 /// Places the fake Moon's centre at `centre` (arcseconds on the sky from the
@@ -262,8 +303,11 @@ func theBrightestOfNineGathersASliverIntoTheFrame(mirrored: Bool, rotationDeg: D
     defer { try? mount.stopTracking() }
     #expect(outcome.inView)
     #expect(outcome.flux > 2 * outcome.startFlux, "light \(outcome.startFlux) → \(outcome.flux)")
+    // It stops once the view holds enough Moon for its focus (not at the
+    // centre): the frame's centre on the disk and a third of it lit.
     let p = camera.pointing
-    #expect(hypot(p.x, p.y) < 300 - 60, "ends at \(p), \(hypot(p.x, p.y))″ from the centre")
+    #expect(hypot(p.x, p.y) < 300 - 30, "ends at \(p), \(hypot(p.x, p.y))″ from the centre")
+    #expect(outcome.view.lit >= 0.3, "lit \(outcome.view.lit)")
 }
 
 /// No Moon anywhere near: not in view, and back where it started.
