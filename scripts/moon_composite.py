@@ -67,6 +67,10 @@ HOME_TZ = dt.timezone(dt.timedelta(hours=-8))  # the site's winter time, for nam
 SUN_BEST, SUN_LOW, SUN_HIGH = 8.0, 1.5, 30.0  # degrees above the local horizon
 BASE_WEIGHT = 0.02
 MIN_CRATERS = 30  # matched features for a piece to be placed
+# How far the craters may move a piece from where the ephemeris and its
+# limb put it: further, and the match (or the mosaic's stitch) is wrong.
+MAX_TURN, MAX_SCALE = 8.0, 0.05  # degrees; fraction of the size
+ISLAND_MIN = 0.003  # of the disc: a mosaic's separate part checked on its own
 LEVEL_SCALE = 0.04  # of the radius: brightness matched to the base over this
 
 
@@ -186,6 +190,7 @@ class Piece:
     sun_alt: np.ndarray | None = None
     weight: np.ndarray | None = None
     notes: list[str] = field(default_factory=list)
+    blend: bool = True  # in the composite (else only measured, for its coordinates)
 
 
 def local_time(s: str) -> dt.datetime:
@@ -208,7 +213,7 @@ def discover(data: Path) -> tuple[list[Piece], str | None]:
     runs = []
     for name, e in log.items():
         folder = data / e.get("folder", name)
-        if (e.get("kind") != "capture" or name in exclude or not folder.is_dir()
+        if (e.get("kind") != "capture" or not folder.is_dir()
                 or "simulated" in (e.get("camera") or "").lower()):
             continue
         src = next((p for p in (folder / f"Moon_{name}.tif", folder / f"Moon_{name}.png") if p.exists()), None)
@@ -216,7 +221,7 @@ def discover(data: Path) -> tuple[list[Piece], str | None]:
             runs.append((name, folder, src, e))
     # One per night (a night runs noon to noon): the most tiles, then the later.
     nights: dict[str, tuple] = {}
-    for r in runs:
+    for r in (r for r in runs if r[0] not in exclude):
         t = dt.datetime.strptime(r[0][:16], "%Y-%m-%d_%H-%M")
         night = (t - dt.timedelta(hours=12)).date().isoformat()
         key = (r[3].get("tiles_captured") or 0, r[0])
@@ -225,14 +230,17 @@ def discover(data: Path) -> tuple[list[Piece], str | None]:
     base = man.get("base")
     if base and base not in {r[0] for r in nights.values()}:
         nights["base"] = next((r for r in runs if r[0] == base), None) or nights.get("base")
+    # Every run is measured, for its coordinates; one a night is blended.
+    chosen = {r[0] for r in nights.values() if r}
     pieces = []
-    for name, folder, src, e in [r for r in nights.values() if r]:
+    for name, folder, src, e in runs:
         run = mf.read_run(folder)
         if not run.get("first_tile"):
             continue
         mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
         cam = (e.get("camera") or "").split(" (")[0]
-        pieces.append(Piece(name, "mosaic", src, cam, mid, journal=f"moon-mosaic:{name}", run=name))
+        pieces.append(Piece(name, "mosaic", src, cam, mid, journal=f"moon-mosaic:{name}", run=name,
+                            blend=name in chosen))
     seen_dwarf = set()
     for folder in sorted(p for p in data.iterdir() if p.is_dir() and mf.RUN.match(p.name)):
         for d in sorted(folder.glob("DWARF_*.jpg")):
@@ -350,11 +358,15 @@ def project(p: Piece, R: int, size: int, need_sun: bool = True) -> None:
     p.canvas = np.clip(p.canvas, 0, None)
     inside = cv2.remap(cov, mx, my, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
     p.valid = disc & (toward > 0.08) & inside
+    # Where every 4th face pixel comes from in the piece's own image, to
+    # carry a mask on the face back to it.
+    k = f if f > 1.3 else 1.0
+    p.src_map = (mx[::4, ::4] * k, my[::4, ::4] * k, f)
     if need_sun:
         s = p.face.sun
-        p.sun_alt = np.degrees(np.arcsin(np.clip(v[0] * s[0] + v[1] * s[1] + v[2] * s[2], -1, 1)))
-        p.foreshortening = np.sqrt(np.clip(toward, 0, 1))
-        p.toward = toward
+        p.sun_alt = np.degrees(np.arcsin(np.clip(v[0] * s[0] + v[1] * s[1] + v[2] * s[2], -1, 1))).astype(np.float32)
+        p.foreshortening = np.sqrt(np.clip(toward, 0, 1)).astype(np.float32)
+        p.toward = toward.astype(np.float32)
         p.res = min(1.0, r * f / R)
         p.real = real_detail(p)
 
@@ -551,8 +563,7 @@ def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, ou
             rings.append([[int(pt[0][0]), int(pt[0][1])] for pt in c])
         if not rings:
             continue
-        col = palette[len(entries) % len(palette)]
-        colours[p.id] = col
+        col = colours.setdefault(p.id, palette[len(colours) % len(palette)])
         for ring in rings:
             cv2.polylines(over, [np.array(ring, np.int32)], True, col, max(2, size // 1200))
         alt = p.sun_alt[assign == i] if p.sun_alt is not None else None
@@ -598,6 +609,200 @@ def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, ou
     return doc
 
 
+def plausible(m: dict | None) -> bool:
+    return bool(m and m["craters"] >= MIN_CRATERS and abs(m["turn"]) <= MAX_TURN
+                and abs(m["scale"] - 1) <= MAX_SCALE)
+
+
+def settle(p: Piece, q: Piece, m: dict, R: int, size: int) -> dict | None:
+    """Moves p to where its craters match q's, again until it stays; the
+    last match, or None if it never settled."""
+    for _ in range(4):
+        correct(p, m, R)
+        project(p, R, size)
+        m = match(p, q, size)
+        if not m or (abs(m["turn"]) < 0.05 and math.hypot(*m["shift"]) < 0.5 and abs(m["scale"] - 1) < 2e-4):
+            return m
+    if m and (abs(m["turn"]) > 0.3 or math.hypot(*m["shift"]) > 3):
+        return None
+    return m
+
+
+def described(q: Piece, m: dict) -> str:
+    return (f"matched to {q.id} ({m['craters']} craters): turned {-m['turn']:+.2f}°, "
+            f"size ×{1 / m['scale']:.3f}, moved {math.hypot(*m['shift']):.0f} px")
+
+
+def islands(p: Piece, R: int) -> list[np.ndarray]:
+    """A mosaic's separate parts on the face (at a quarter of its size),
+    largest first: groups of tiles the stitch could join only across a gap,
+    so placed by the mount's aim, not by overlap. Thin joins (a blend's
+    edge) don't join them."""
+    from scipy import ndimage as nd
+
+    m = (p.valid & p.real)[::4, ::4]
+    core = nd.binary_erosion(m, iterations=6)
+    lab, n = nd.label(core)
+    if n < 2:
+        return []
+    areas = nd.sum(core, lab, range(1, n + 1)) * 16
+    keep = [i + 1 for i in np.argsort(-areas) if areas[i] > ISLAND_MIN * math.pi * R * R]
+    if len(keep) < 2:
+        return []
+    seeds = np.isin(lab, keep)
+    _, (iy, ix) = nd.distance_transform_edt(~seeds, return_indices=True)
+    grown = np.where(m, lab[iy, ix], 0)
+    return [grown == i for i in keep]
+
+
+def full_size(small: np.ndarray, size: int) -> np.ndarray:
+    return np.repeat(np.repeat(small, 4, 0), 4, 1)[:size, :size]
+
+
+def in_source(p: Piece, small: np.ndarray) -> np.ndarray:
+    """A mask on the face (a quarter of its size) carried back to the
+    piece's own image."""
+    import cv2
+    from scipy import ndimage as nd
+
+    mx, my, f = p.src_map
+    h, w = p.lum.shape
+    g = int(4 * max(f, 1.0)) + 1  # the samples' spacing in the image, about
+    ys, xs = np.nonzero(small)
+    sx, sy = mx[ys, xs], my[ys, xs]
+    ok = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
+    grid = np.zeros((h // g + 1, w // g + 1), np.uint8)
+    grid[(sy[ok] // g).astype(int), (sx[ok] // g).astype(int)] = 1
+    grid = nd.binary_dilation(nd.binary_closing(grid, iterations=2), iterations=1).astype(np.uint8)
+    return cv2.resize(grid, (grid.shape[1] * g, grid.shape[0] * g), interpolation=cv2.INTER_NEAREST)[:h, :w] > 0
+
+
+def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
+    """Checks each separate part of a placed mosaic against the other
+    pieces. A part whose craters lie elsewhere (the stitch misplaced it),
+    or one nothing confirms other than the largest, is left out: the
+    misplaced groups of tiles seen so far were askew inside too, so no
+    single move would place them."""
+    import types
+
+    parts = islands(p, R)
+    if not parts:
+        return
+    others = near(p, [q for q in placed if q is not p])[:5]
+    cut = np.zeros(p.lum.shape, bool)
+    for n, small in enumerate(parts):
+        view = types.SimpleNamespace(canvas=p.canvas, valid=full_size(small, size) & p.valid)
+        best = None
+        for q in others:
+            m = match(view, q, size)
+            if plausible(m) and (best is None or m["craters"] > best[0]["craters"]):
+                best = (m, q)
+        share = small.sum() * 16 / (math.pi * R * R)
+        if best and abs(best[0]["turn"]) < 0.3 and math.hypot(*best[0]["shift"]) < 3:
+            continue  # where the whole put it
+        if n == 0 and not best:
+            continue  # the largest part, which the whole's match rests on
+        if best:
+            m, q = best
+            why = f"the stitch misplaced (its craters lie {math.hypot(*m['shift']):.0f} px from {q.id}'s)"
+        else:
+            why = "no other image confirms"
+        p.notes.append(f"a part ({share:.1%} of the disc) {why}: left out")
+        cut |= in_source(p, small)
+    if cut.any():
+        p.covered = p.covered & ~cut
+        project(p, R, size)
+
+
+def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
+    """Lines every piece up with the others; returns those placed."""
+    # Every piece is matched, crater by crater, to pieces already placed,
+    # starting from the anchor: the mosaic whose turn the bright limb
+    # measured, most lit. Each is tried against the placed pieces nearest
+    # it in the Sun's colongitude (alike in lighting), and the best match
+    # wins. A piece nothing matches is left out, and so is one the craters
+    # would move implausibly far from where the ephemeris put it.
+    measured = [p for p in ok if "bright limb" in p.north_how]
+    if not measured:
+        sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
+    anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.blend, p.face.lit_percent))
+    anchor.north_how += "; the anchor"
+    placed, waiting = [anchor], [p for p in ok if p is not anchor]
+    implausible = {}
+
+    def colong_gap(a, b):
+        return abs((a.face.colongitude - b.face.colongitude + 180) % 360 - 180)
+
+    def near(p, qs):
+        return sorted(qs, key=lambda q: colong_gap(p, q))
+
+    progress = True
+    while waiting and progress:
+        progress = False
+        for p in sorted(waiting, key=lambda p: min(colong_gap(p, q) for q in placed)):
+            best = None
+            for q in near(p, placed)[:4]:
+                m = match(p, q, size)
+                if m and m["craters"] >= MIN_CRATERS and not plausible(m):
+                    implausible[p.id] = described(q, m)
+                elif plausible(m) and (best is None or m["craters"] > best[0]["craters"]):
+                    best = (m, q)
+            if not best:
+                continue
+            m, q = best
+            p.north_how = described(q, m)
+            waiting.remove(p)
+            if settle(p, q, m, R, size) is None:
+                print(f"{p.id}: left out (matching to {q.id} didn't settle)")
+                continue
+            print(f"{p.id}: {p.north_how}")
+            placed.append(p)
+            progress = True
+            if p.kind == "mosaic":
+                check_parts(p, placed, R, size, near)
+    if anchor.kind == "mosaic":
+        check_parts(anchor, placed, R, size, near)
+    for p in waiting:
+        why = f"the craters would move it implausibly: {implausible[p.id]}" if p.id in implausible \
+            else "no piece's craters matched it"
+        print(f"{p.id}: left out ({why})")
+    return placed
+
+
+def selenographic(p: Piece) -> dict:
+    """Where the Moon lies in the piece's own image, for a lat/lon grid:
+    the disc's centre and radius (pixels, origin top left), lunar north's
+    angle from up (counterclockwise positive) and the sub-Earth point."""
+    cx, cy, r = p.circle
+    lon, lat = p.face.libration
+    d = {"cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
+         "north_deg": round((-p.north + 180) % 360 - 180, 2),
+         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3), "mirrored": False,
+         "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "source": ("the ephemeris (IAU 2009 rotation, seen from the site) and the limb's circle, then lined up "
+                    "crater by crater with the other Moon images by moon_composite.py: " + p.north_how)}
+    if p.notes:
+        d["note"] = "this holds for the mosaic's main part, not for " + "; ".join(p.notes)
+    return d
+
+
+def write_selenographic(pieces: list[Piece], out: Path) -> None:
+    """Each mosaic's in its run's processing/finish.json; the DWARF
+    images' in Composite/selenographic.json, by journal key (else file
+    name), in the pixels of the image named."""
+    dwarf = {}
+    for p in pieces:
+        d = selenographic(p)
+        if p.kind == "mosaic":
+            mf.note_finish(p.source.parent, selenographic=d)
+        else:
+            dwarf[p.journal or f"file:{p.source.name}"] = {"image": p.source.name, **d}
+    (out / "selenographic.json").write_text(json.dumps(
+        {"made": dt.datetime.now(HOME_TZ).strftime("%Y-%m-%d %H:%M"), "images": dwarf}, indent=1) + "\n")
+    print(f"Coordinates: {sum(p.kind == 'mosaic' for p in pieces)} runs' finish.json, "
+          f"{len(dwarf)} DWARF images in {out / 'selenographic.json'}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("data", type=Path)
@@ -626,53 +831,7 @@ def main() -> None:
         lib = p.face.libration
         print(f"{p.id}: {p.camera}, {p.face.lit_percent:.0f}% lit, {'waxing' if p.face.waxing else 'waning'}, "
               f"libration {lib[0]:+.1f}° {lib[1]:+.1f}°, r {p.circle[2]:.0f} px, north {p.north:.1f}° ({p.north_how})")
-    # Every piece is matched, crater by crater, to pieces already placed,
-    # starting from the anchor: the mosaic whose turn the bright limb
-    # measured, most lit. Each is tried against the placed pieces nearest
-    # it in the Sun's colongitude (alike in lighting), and the best match
-    # wins. A piece nothing matches is left out.
-    measured = [p for p in ok if "bright limb" in p.north_how]
-    if not measured:
-        sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
-    anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.face.lit_percent))
-    anchor.north_how += "; the anchor"
-    placed, waiting = [anchor], [p for p in ok if p is not anchor]
-
-    def colong_gap(a, b):
-        return abs((a.face.colongitude - b.face.colongitude + 180) % 360 - 180)
-
-    progress = True
-    while waiting and progress:
-        progress = False
-        for p in sorted(waiting, key=lambda p: min(colong_gap(p, q) for q in placed)):
-            best = None
-            for q in sorted(placed, key=lambda q: colong_gap(p, q))[:4]:
-                m = match(p, q, size)
-                if m and m["craters"] >= MIN_CRATERS and (best is None or m["craters"] > best[0]["craters"]):
-                    best = (m, q)
-            if not best:
-                continue
-            m, q = best
-            first = m
-            for _ in range(4):
-                correct(p, m, R)
-                project(p, R, size)
-                m = match(p, q, size)
-                if not m or (abs(m["turn"]) < 0.05 and math.hypot(*m["shift"]) < 0.5 and abs(m["scale"] - 1) < 2e-4):
-                    break
-            p.north_how = (f"matched to {q.id} ({first['craters']} craters): turned {-first['turn']:+.2f}°, "
-                           f"size ×{1 / first['scale']:.3f}, moved {math.hypot(*first['shift']):.0f} px")
-            if m and (abs(m["turn"]) > 0.3 or math.hypot(*m["shift"]) > 3):
-                print(f"{p.id}: left out (matching to {q.id} didn't settle: {m['turn']:+.2f}°, "
-                      f"{math.hypot(*m['shift']):.1f} px off)")
-                waiting.remove(p)
-                continue
-            print(f"{p.id}: {p.north_how}")
-            placed.append(p)
-            waiting.remove(p)
-            progress = True
-    for p in waiting:
-        print(f"{p.id}: left out (no piece's craters matched it)")
+    placed = place(ok, R, size)
     for p in placed:
         for n in p.notes:
             print(f"{p.id}: {n}")
@@ -680,8 +839,9 @@ def main() -> None:
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"
     out.mkdir(exist_ok=True)
+    write_selenographic(ok, out)
     for lighting, waxing in (("waxing", True), ("waning", False)):
-        group = [p for p in ok if p is not base and p.face.waxing == waxing]
+        group = [p for p in ok if p is not base and p.blend and p.face.waxing == waxing]
         if not group:
             continue
         doc = build(lighting, base, group, R, size, out)
