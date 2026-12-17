@@ -684,21 +684,26 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             from PIL import Image
 
             im = Image.open(jpeg)
-            im.thumbnail((900, 900))
+            im.thumbnail((1200, 1200))
             ax = fig.add_axes([0.07, 0.69, 0.27, 0.21])
-            ax.imshow(im, cmap="gray", vmin=0, vmax=255)  # greyscale: not matplotlib's green-yellow default
+            # Greyscale, not matplotlib's green-yellow default; and
+            # interpolation "none" puts the sharpened JPEG's own pixels in
+            # the PDF (otherwise resampled to the figure's 100 dpi, soft).
+            ax.imshow(im, cmap="gray", vmin=0, vmax=255, interpolation="none")
             ax.axis("off")
             ax.set_title("final mosaic", fontsize=8.5, color="#555")
         dwarf = sorted(folder.glob("DWARF_*.jpg"))
         if dwarf:
             ax = fig.add_axes([0.365, 0.69, 0.27, 0.21])
-            ax.imshow(moon_crop(dwarf[0]))
+            ax.imshow(moon_crop(dwarf[0]), interpolation="none")
             ax.axis("off")
             ax.set_title(f"DWARF 3 for comparison ({dwarf[0].stem[17:].replace('-', ':')})", fontsize=8.5, color="#555")
         if plan:
             ax = fig.add_axes([0.66, 0.69, 0.27, 0.21])
             draw_plan(ax, plan, run, offs)
-            ax.set_title("the plan  (red: not captured; dot: off the log)", fontsize=7.5, color="#555")
+            ax.set_title("the plan  (red: not captured)", fontsize=7.5, color="#555")
+            if offs:
+                plan_dot_key(fig.add_axes([0.70, 0.672, 0.19, 0.008]))
         y = 0.655
         y = section(fig, y, "Session & Site", [
             ("Local start", local(first, "%Y-%m-%d %H:%M:%S") if first else run.get("log_start", "?")),
@@ -883,6 +888,9 @@ def moon_crop(path: Path):
     return im.crop((int(cx - half), int(cy - half), int(cx + half), int(cy + half)))
 
 
+DOT_SCALE = 120  # arcsec: the plan's dot colours run from 0 to this
+
+
 def draw_plan(ax, plan: dict, run: dict, offs: dict) -> None:
     from matplotlib.patches import Circle, Rectangle
     import matplotlib.pyplot as plt
@@ -898,13 +906,30 @@ def draw_plan(ax, plan: dict, run: dict, offs: dict) -> None:
                                ec="#f0a030" if got else "red", lw=0.6 if got else 1.4))
         o = offs.get(t["id"])
         if got and o is not None:
-            ax.add_patch(Circle((cx, cy), min(w, h) * 0.12, fc=cmap(min(o / 120, 1)), ec="none"))
+            ax.add_patch(Circle((cx, cy), min(w, h) * 0.12, fc=cmap(min(o / DOT_SCALE, 1)), ec="none"))
     r = plan["moonRadiusPixels"] + max(w, h)
     ax.set_xlim(-r, r)
     ax.set_ylim(r, -r)
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
+
+
+def plan_dot_key(ax) -> None:
+    """The plan's dots: how far the stitch put each tile from where the
+    mount's log said it pointed."""
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    ax.imshow(np.linspace(0, 1, 256)[None, :], aspect="auto", cmap=plt.get_cmap("viridis"),
+              extent=(0, DOT_SCALE, 0, 1))
+    ax.set_yticks([])
+    ax.set_xticks([0, DOT_SCALE / 2, DOT_SCALE])
+    ax.set_xticklabels(["0″", f"{DOT_SCALE // 2}″", f"{DOT_SCALE}″+"], fontsize=6, color="#555")
+    ax.tick_params(length=2, pad=1)
+    for side in ax.spines.values():
+        side.set_linewidth(0.4)
+    ax.set_title("dot: the stitch's place for the tile vs the mount's aim", fontsize=6, color="#555", pad=2)
 
 
 def exposure_quality(folder: Path) -> list[tuple[str, str]]:
