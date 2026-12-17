@@ -405,10 +405,12 @@ def lit_direction(lum, covered) -> dict | None:
     return {"clockwise_from_up": mid, "lit_arc_deg": round(span, 1), "radius_px": round(r * k)}
 
 
-def limb_circle(lum, covered) -> tuple[float, float, float] | None:
+def limb_circle(lum, covered, radius: float | None = None) -> tuple[float, float, float] | None:
     """The Moon's limb as a circle (centre x, y and radius, in pixels): a fit
     to the lit area's sharpest edge, which is the limb (the terminator's
-    edge is soft), with outliers left out."""
+    edge is soft), with outliers left out. Given a radius measured before
+    (a partial mosaic's short arcs of limb fit loosely), only circles
+    within 4% of it are tried."""
     import numpy as np
     from scipy import ndimage as nd
 
@@ -436,9 +438,13 @@ def limb_circle(lum, covered) -> tuple[float, float, float] | None:
         except np.linalg.LinAlgError:
             continue
         r = math.sqrt(max(c + cx * cx + cy * cy, 0))
+        if radius and abs(r * k / radius - 1) > 0.04:
+            continue
         inl = np.abs(np.hypot(xs - cx, ys - cy) - r) < 1.5
         if best is None or inl.sum() > best.sum():
             best = inl
+    if best is None:
+        return None
     cx, cy, c = np.linalg.lstsq(np.c_[2 * xs[best], 2 * ys[best], np.ones(best.sum())],
                                 xs[best] ** 2 + ys[best] ** 2, rcond=None)[0]
     return cx * k, cy * k, math.sqrt(c + cx * cx + cy * cy) * k
@@ -463,6 +469,10 @@ def turn_to_zenith(src: Path, run: dict) -> None:
     fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
     with tifffile.TiffFile(src) as t:
         has_alpha = bool(t.pages[0].extrasamples)
+    if has_alpha and "selenographic" in fin:
+        # A fresh stitch: the coordinates measured on the last one are stale.
+        fin.pop("selenographic")
+        fin_path.write_text(json.dumps(fin, indent=1) + "\n")
     sel = fin.get("selenographic") or {}
     by_craters = "zenith_up_north_deg" in sel and fin.get("zenith_turn", {}).get("why_not")
     if ("zenith_turn" in fin and not has_alpha and not by_craters) or not run.get("first_tile") \

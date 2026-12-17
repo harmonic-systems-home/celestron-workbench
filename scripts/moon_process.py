@@ -1,15 +1,22 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.10"
-# dependencies = ["numpy>=1.26", "tifffile>=2024.1", "imagecodecs>=2024.1"]
+# requires-python = ">=3.11"
+# dependencies = ["numpy>=1.26", "tifffile>=2024.1", "imagecodecs>=2024.1", "scipy>=1.11",
+#                 "opencv-python-headless>=4.9", "pillow>=10", "astropy>=6.0"]
 # ///
 """Turns a Moon mosaic session into one image (ADR 0019, step 6).
 
     moon_process.py <session folder> [--quick] [--pss PATH] [--hugin DIR]
+                    [--reference IMAGE ...]
 
 1. Stack each captured tile's SER: Planetary System Stacker in Surface mode,
    or, with --quick or without PSS, a lucky-imaging stack here (the sharpest
    quarter of the frames, aligned by phase correlation and averaged).
+   With --reference (any picture of the Moon that night: a DWARF 3 shot,
+   another mosaic), each tile is first found in the picture by its craters,
+   and that place stands in for the log's: for runs whose log was far off
+   (before tracking, 2026-11-19 and -20) or whose tiles barely overlap.
+   --leave-out drops tiles by id that still land wrong.
 2. Stitch with Hugin's command-line tools, each tile seeded where the session
    log says it was (encoders and calibration, in the camera's own pixels);
    cpfind finds control points only between tiles that overlap there, and
@@ -348,7 +355,8 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
             # 2026-12-15 runs, whose logged places alone made a clean Moon.
             sy_ = np.arange(m.shape[0]); sy_ = np.where(sy_ > m.shape[0] // 2, sy_ - m.shape[0], sy_)
             sx_ = np.arange(m.shape[1]); sx_ = np.where(sx_ > m.shape[1] // 2, sx_ - m.shape[1], sx_)
-            near = (np.abs(sy_[:, None] * step - ly) <= LOG_WINDOW_PX) & (np.abs(sx_[None, :] * step - lx) <= LOG_WINDOW_PX)
+            win = max(tiles[i].get("window", LOG_WINDOW_PX), tiles[j].get("window", LOG_WINDOW_PX))
+            near = (np.abs(sy_[:, None] * step - ly) <= win) & (np.abs(sx_[None, :] * step - lx) <= win)
             m = np.where(near, m, -1)
             y, x = np.unravel_index(np.argmax(m), m.shape)
             if m[y, x] < 0.5:
@@ -438,6 +446,142 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
     return out, len(used)
 
 
+def moon_view(img: np.ndarray, scale: float):
+    """An 8-bit, brightness-levelled view at scale, for matching craters
+    across pictures, and where it shows the Moon."""
+    import cv2
+    from scipy import ndimage as nd
+
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+    on = small > 0.05 * np.percentile(small, 99.9)
+    x = np.where(on, small / (nd.gaussian_filter(small, 12) + 1e-3 * small.max()), 0)
+    if on.sum() > 500:
+        x = np.clip(x / max(float(np.percentile(x[on], 99.5)), 1e-6), 0, 1)
+    return (x * 255).astype(np.uint8), (on * 255).astype(np.uint8)
+
+
+def read_picture(path: Path) -> np.ndarray:
+    """A reference picture's brightness, whatever its format."""
+    s = path.suffix.lower()
+    if s in (".tif", ".tiff"):
+        a = tifffile.imread(path).astype(np.float32)
+        if a.ndim == 3:
+            a = a[..., : 3 if a.shape[2] >= 3 else 1].mean(axis=2)
+        return a
+    if s == ".fits":
+        from astropy.io import fits
+
+        a = fits.getdata(path).astype(np.float32)
+        return a.mean(axis=0) if a.ndim == 3 else a
+    from PIL import Image
+
+    return np.asarray(Image.open(path).convert("L"), np.float32)
+
+
+def place_by_reference(stacked: list[tuple[dict, Path]], plan: dict, refs: list[Path],
+                       sky: set[int]) -> dict[int, tuple[float, float, float]]:
+    """Each tile found in reference pictures of the Moon by its craters: its
+    place (the plan's pixels) and roll (degrees). The tiles' turn and scale
+    in the picture are all alike, which fixes how the picture lies against
+    the plan; each picture's places are shifted to agree with the log on
+    the median, and a later picture only adds tiles an earlier one missed.
+    Returns {id: (x, y, roll)}."""
+    import cv2
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import moon_finish as mf
+
+    sift, bf = cv2.SIFT_create(40000), cv2.BFMatcher()
+    lums = {}
+    for t, p in stacked:
+        if t["id"] in sky:
+            continue
+        a = tifffile.imread(p).astype(np.float32)
+        lums[t["id"]] = a[..., : min(3, a.shape[2])].mean(axis=2) if a.ndim == 3 else a
+    found: dict[int, tuple[float, float, float]] = {}
+    tile_by_id = {t["id"]: t for t, _ in stacked}
+    for ref in refs:
+        img = read_picture(ref)
+        circle = mf.limb_circle(img, np.ones(img.shape, bool))
+        if not circle:
+            print(f"  {ref.name}: no limb found; not used.")
+            continue
+        # The picture's pixels per the plan's, roughly: the plan's Moon size
+        # is only as good as its calibration (2026-11-19: 9% small). The
+        # tiles' matches then measure it.
+        ratio = circle[2] / plan["moonRadiusPixels"]
+        st = min(0.5, max(0.2, ratio))  # tiles matched at this scale of theirs
+        fr, mr = moon_view(img, st / ratio)
+        kr, dr = sift.detectAndCompute(fr, mr)
+        hits = []  # (id, flip, turn, scale, centre in the plan's scale about the picture, craters)
+        for tid, lum in lums.items():
+            best = None
+            for flip in (False, True):
+                ft, mt = moon_view(lum[::-1] if flip else lum, st)
+                kt, dt = sift.detectAndCompute(ft, mt)
+                if dt is None or len(kt) < 8:
+                    continue
+                good = [m for m, n in (q for q in bf.knnMatch(dt, dr, k=2) if len(q) == 2) if m.distance < 0.8 * n.distance]
+                if len(good) < 8:
+                    continue
+                M, inl = cv2.estimateAffinePartial2D(np.float32([kt[g.queryIdx].pt for g in good]),
+                                                     np.float32([kr[g.trainIdx].pt for g in good]),
+                                                     method=cv2.RANSAC, ransacReprojThreshold=2)
+                if M is None:
+                    continue
+                n, sc = int(inl.sum()), math.hypot(M[0, 0], M[1, 0])
+                if n >= 12 and 0.75 < sc < 1.33 and (best is None or n > best[-1]):
+                    h, w = ft.shape
+                    c = M @ np.array([w / 2, h / 2, 1.0]) / st  # the tile's centre, the plan's scale
+                    best = (tid, flip, math.degrees(math.atan2(M[1, 0], M[0, 0])), sc, c, n)
+            if best:
+                hits.append(best)
+        if len(hits) < 2:
+            print(f"  {ref.name}: {len(hits)} tiles found; not used.")
+            continue
+        # The picture is mirrored against the camera or not, one way for all.
+        flip = sum(h[1] for h in hits) * 2 > len(hits)
+        hits = [h for h in hits if h[1] == flip]
+        turns = np.array([h[2] for h in hits])
+        turn = float(np.median(turns))
+        size = float(np.median([h[3] for h in hits]))
+        # A tile turned or sized unlike the rest matched falsely.
+        hits = [h for h in hits if abs(h[2] - turn) < 3 and abs(h[3] / size - 1) < 0.03]
+        # The picture's frame in the plan's: undo the turn, then the mirror.
+        c, s_ = math.cos(math.radians(-turn)), math.sin(math.radians(-turn))
+        pts = {}
+        for tid, _, tturn, _, cen, n in hits:
+            cen = cen / size  # the plan's scale, as the matches measured it
+            x, y = c * cen[0] - s_ * cen[1], s_ * cen[0] + c * cen[1]
+            if flip:
+                y = -y
+            roll = tturn - turn
+            pts[tid] = (x, y, -roll if flip else roll, n)
+        # A false match lands far from where the other tiles say it should,
+        # against the log's spacing: dropped if the log's place, shifted by
+        # the median, is further off than the log could be.
+        sx = float(np.median([pts[t][0] - tile_by_id[t]["logged"][0] for t in pts]))
+        sy = float(np.median([pts[t][1] - tile_by_id[t]["logged"][1] for t in pts]))
+        if found:  # agree with the tiles an earlier picture placed
+            common = [t for t in pts if t in found]
+            if common:
+                sx = float(np.median([pts[t][0] - found[t][0] for t in common]))
+                sy = float(np.median([pts[t][1] - found[t][1] for t in common]))
+        new = 0
+        for tid, (x, y, roll, n) in pts.items():
+            lx, ly = tile_by_id[tid]["logged"]
+            if found and tid in found:
+                continue
+            if not found and math.hypot(x - sx - lx, y - sy - ly) > 0.6 * plan["frameWidth"]:
+                continue
+            found[tid] = (x - sx, y - sy, roll)
+            new += 1
+        print(f"  {ref.name}: {len(hits)} tiles found by their craters ({'mirrored' if flip else 'not mirrored'}, "
+              f"turned {turn:+.1f}°, the plan's scale ×{size:.3f}); {new} placed by it.")
+    REPORT.update(tiles_placed_by_reference=sorted(found), references=[r.name for r in refs])
+    return found
+
+
 def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], arcsec: float, path: Path) -> None:
     """Each tile's place from the images against where the session log put
     it (the encoders and the Moon model) and where the plan wanted it."""
@@ -445,7 +589,7 @@ def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], 
     offs = []
     for t in sorted(tiles, key=lambda t: t["start"]):
         x, y = placed[t["id"]]
-        lx, ly = t["logged"]
+        lx, ly = t.get("mount", t["logged"])
         px, py = t["planned"]
         lo = math.hypot(x - lx, y - ly) * arcsec
         po = math.hypot(x - px, y - py) * arcsec
@@ -454,7 +598,7 @@ def report_placement(tiles: list[dict], placed: dict[int, tuple[float, float]], 
     path.write_text("\n".join(lines) + "\n")
     # How the log's positions map onto the images' (a scale off shows as a
     # stretch that grows toward the edges).
-    L = np.array([[*placed[t["id"]], *t["logged"]] for t in tiles])
+    L = np.array([[*placed[t["id"]], *t.get("mount", t["logged"])] for t in tiles])
     X = np.c_[L[:, 2:], np.ones(len(L))]
     coef = np.linalg.lstsq(X, L[:, :2], rcond=None)[0]
     a2 = coef[:2].T  # image ≈ a2 · logged + t
@@ -501,12 +645,15 @@ def stitch(
     sets = [f"v={plan['frameWidth'] * scale:.8f}"]  # all the frame's size: one lens
     for i, tile in enumerate(tiles):
         cx, cy = tile["center"]
-        sets += [f"y{i}={cx * scale:.8f}", f"p{i}={-cy * scale:.8f}", f"r{i}=0"]
+        sets += [f"y{i}={cx * scale:.8f}", f"p{i}={-cy * scale:.8f}", f"r{i}={tile.get('roll', 0.0):.4f}"]
     seeded = work / "seeded.pto"
     hugin(tools, "pto_var", "--set=" + ",".join(sets), "-o", str(seeded), str(base))
     # Positions only, the lens fixed; the tile nearest the Moon's centre (the
     # most detail) holds the frame.
-    a = min(range(len(tiles)), key=lambda i: math.hypot(*tiles[i]["center"]))
+    # With reference pictures, a tile they placed holds it, so the tiles
+    # placed by overlaps alone share the pictures' frame, turn included.
+    held = [i for i in range(len(tiles)) if "roll" in tiles[i]] or range(len(tiles))
+    a = min(held, key=lambda i: math.hypot(*tiles[i]["center"]))
     hugin(tools, "pto_var", f"--opt=y,p,r,!y{a},!p{a},!r{a}", "-o", str(seeded), str(seeded))
     side = int(2.2 * plan["moonRadiusPixels"]) & ~1
     hugin(
@@ -533,7 +680,7 @@ def stitch(
         moved = math.hypot(y / scale - cx, -p / scale - cy)
         if moved > 0.5 * plan["frameHeight"] or abs(r) > 5:
             reset.append(tile["id"])
-            sets = f"y{i}={cx * scale:.8f},p{i}={-cy * scale:.8f},r{i}=0"
+            sets = f"y{i}={cx * scale:.8f},p{i}={-cy * scale:.8f},r{i}={tile.get('roll', 0.0):.4f}"
             hugin(tools, "pto_var", "--set=" + sets, "-o", str(final), str(final))
     for old in [*work.glob("remap*.tif"), *work.glob("remap*.covered")]:
         old.unlink()
@@ -796,11 +943,20 @@ def main() -> None:
     ap.add_argument("--quick", action="store_true", help="stack here, without PSS")
     ap.add_argument("--pss", default=os.environ.get("PSS", PSS_DEFAULT))
     ap.add_argument("--hugin", default=os.environ.get("HUGIN_TOOLS", HUGIN_DEFAULT))
+    ap.add_argument("--reference", type=Path, action="append", default=[],
+                    help="a picture of the Moon that night to place the tiles by (repeatable)")
+    ap.add_argument("--leave-out", default="", metavar="IDS",
+                    help="tiles to leave out, by id (comma-separated): ones placed wrongly and nothing to fix them by")
     args = ap.parse_args()
 
     folder = args.session.expanduser().resolve()
     raw = folder / "captures" if (folder / "captures" / "session.ndjson").exists() else folder
     plan, tiles = load_session(raw)
+    left_out = {int(x) for x in args.leave_out.split(",") if x.strip()}
+    if left_out:
+        tiles = [t for t in tiles if t["id"] not in left_out]
+        print(f"Leaving out tiles {', '.join(map(str, sorted(left_out)))}, as asked.")
+        REPORT.update(left_out_by_hand=sorted(left_out))
     if not tiles:
         sys.exit("No captured tiles in the session log.")
     if not os.path.exists(os.path.join(args.hugin, "nona")):
@@ -834,6 +990,27 @@ def main() -> None:
 
     match_channels([p for _, p in stacked])
     pad_to_frame([p for _, p in stacked], plan["frameHeight"], plan["frameWidth"])
+    if args.reference:
+        print("Finding each tile in the reference pictures.")
+        for tile, _ in stacked:
+            tile["mount"] = tile["logged"]
+        lums = []
+        for _, p in stacked:
+            a = tifffile.imread(p).astype(np.float32)
+            lums.append(a[..., : min(3, a.shape[2])].mean(axis=2) if a.ndim == 3 else a)
+        top = max(float(np.percentile(a, 99.5)) for a in lums)
+        sky_now = {t["id"] for (t, _), a in zip(stacked, lums) if lit_fraction(a, top) < 0.003}
+        del lums
+        by_ref = place_by_reference(stacked, plan, [r.expanduser().resolve() for r in args.reference], sky_now)
+        for tile, _ in stacked:
+            if tile["id"] in by_ref:
+                x, y, roll = by_ref[tile["id"]]
+                tile["logged"], tile["roll"] = (x, y), roll
+        # A pair's match is then sought near the pictures' places, which are
+        # good to a few pixels; with a tile no picture found, anywhere (its
+        # log is what was off).
+        for tile, _ in stacked:
+            tile["window"] = 60 if tile["id"] in by_ref else 100000
     print("Placing the tiles from the images (every pair matched).")
     placed, used = place_by_images(stacked)
     print(f"  {used} matches between tiles.")

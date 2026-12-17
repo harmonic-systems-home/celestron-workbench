@@ -69,7 +69,7 @@ BASE_WEIGHT = 0.02
 MIN_CRATERS = 30  # matched features for a piece to be placed
 # How far the craters may move a piece from where the ephemeris and its
 # limb put it: further, and the match (or the mosaic's stitch) is wrong.
-MAX_TURN, MAX_SCALE = 8.0, 0.05  # degrees; fraction of the size
+MAX_TURN, MAX_SCALE = 8.0, 0.25  # degrees; fraction of the size (a partial mosaic's limb fits loosely: 2026-11-19 re-stitched, 24% large)
 ISLAND_MIN = 0.003  # of the disc: a mosaic's separate part checked on its own
 LEVEL_SCALE = 0.04  # of the radius: brightness matched to the base over this
 
@@ -319,7 +319,12 @@ def uncovered_zeros(lum):
 
 def orient(p: Piece) -> None:
     """Centre, size and which way lunar north points in the image."""
-    p.circle = mf.limb_circle(p.lum, p.covered)
+    # A mosaic measured before keeps its size (the turn and the crop to
+    # zenith up don't change it): a partial one's limb fits loosely.
+    known = None
+    if p.kind == "mosaic" and (fj := p.source.parent / "processing" / "finish.json").exists():
+        known = (json.loads(fj.read_text()).get("selenographic") or {}).get("r")
+    p.circle = mf.limb_circle(p.lum, p.covered, known) or mf.limb_circle(p.lum, p.covered)
     if not p.circle:
         raise ValueError(f"{p.id}: no limb found")
     p.north = p.face.north_from_zenith
@@ -623,13 +628,16 @@ def plausible(m: dict | None) -> bool:
 def settle(p: Piece, q: Piece, m: dict, R: int, size: int) -> dict | None:
     """Moves p to where its craters match q's, again until it stays; the
     last match, or None if it never settled."""
-    for _ in range(4):
+    # As near as q can tell: a DWARF frame, enlarged about 5×, to a few pixels.
+    tol = max(3.0, 2.5 * R / q.circle[2])
+    for _ in range(6):  # a loose limb fit (a partial mosaic) takes a few more
         correct(p, m, R)
         project(p, R, size)
         m = match(p, q, size)
         if not m or (abs(m["turn"]) < 0.05 and math.hypot(*m["shift"]) < 0.5 and abs(m["scale"] - 1) < 2e-4):
             return m
-    if m and (abs(m["turn"]) > 0.3 or math.hypot(*m["shift"]) > 3):
+    if m and (abs(m["turn"]) > 0.3 * tol / 3 or math.hypot(*m["shift"]) > tol):
+        print(f"  {p.id} against {q.id}: still {m['turn']:+.2f}°, ×{m['scale']:.4f}, {math.hypot(*m['shift']):.1f} px off")
         return None
     return m
 
@@ -704,13 +712,17 @@ def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
             if plausible(m) and (best is None or m["craters"] > best[0]["craters"]):
                 best = (m, q)
         share = small.sum() * 16 / (math.pi * R * R)
-        if best and abs(best[0]["turn"]) < 0.3 and math.hypot(*best[0]["shift"]) < 3:
-            continue  # where the whole put it
+        # Where the whole put it, as near as the other image can tell: a
+        # DWARF frame, enlarged about 5×, places it to a few pixels.
+        tol = max(3.0, 2.5 * R / best[1].circle[2]) if best else 3.0
+        if best and abs(best[0]["turn"]) < math.degrees(tol / (0.3 * R)) + 0.2 and math.hypot(*best[0]["shift"]) < tol:
+            continue
         if n == 0 and not best:
             continue  # the largest part, which the whole's match rests on
         if best:
             m, q = best
-            why = f"the stitch misplaced (its craters lie {math.hypot(*m['shift']):.0f} px from {q.id}'s)"
+            why = (f"the stitch misplaced (its craters lie {math.hypot(*m['shift']):.0f} px and "
+                   f"{abs(m['turn']):.1f}° from {q.id}'s)")
         else:
             why = "no other image confirms"
         p.notes.append(f"a part ({share:.1%} of the disc) {why}: left out")
