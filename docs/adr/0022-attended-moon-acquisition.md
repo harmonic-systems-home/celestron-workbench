@@ -208,6 +208,52 @@ was saved `lit: true`), and the plan was centred on Here.
 All of this stays within the attended minimal motion profile: short,
 self-terminating gotos with the operator at the mount.
 
+## Amendment 2a — Find replaced: the brightest of nine, focus, then orient (2026-12-16)
+
+Amendment 2's converge failed on the 2026-12-15 crescent with the ASI482MC. Its
+target was a share of the frame lit, which a crescent in the wider frame can't
+reach. Its orientation was guessed before Orient Camera, and the 482 sits about
+88.7° round and mirrored, which no flip fitted. Each failure also left the mount
+not tracking. Converge and the guessed orientations are gone; Find is now:
+
+- **Track first**, with the Moon in the spotting scope. Every Find ends with
+  tracking on, found or not, and a search that finds nothing goes back to where
+  it started.
+- **Search only if needed.** If the Moon is already in the camera (a blurred one
+  counts, since the 2026-12-12 trigger), there is no search. Otherwise the spiral
+  or sweep ends at the first sighting.
+- **The brightest of nine** (the operator's idea). Unless the frame already holds
+  enough Moon, the mount visits the eight places around it, 15′ apart, and moves
+  to the one with the most light above the sky. Total light survives blur, so this
+  works before focusing. It repeats around the brightest until the middle wins,
+  then at 7.5′, then down to a third of the frame, but only while the frame still
+  holds too little Moon. The places are the mount's own, and only the brightness
+  is read from the frames, so it needs no camera orientation.
+- **"Enough"** is 30% of the frame lit when the frame is sharp, or 45% when it is
+  blurred (blur spreads a limb's light). Sharp means fine detail, measured on
+  cells about 4.7″ across, of at least 0.018 of the lit level. Real in-focus
+  frames read 0.047; the 2026-12-12 defocused sighting read 0.014.
+- **Here, then focus by hand, then Focused: Orient**, which runs Orient Camera and
+  then Orient Moon. Plan is refused until Orient Moon has found the centre; the
+  second-press override is gone.
+- **The spotting scope's offset.** Orient Moon's centre, taken against where the
+  mount pointed when Track was pressed before Find (with the Moon's motion taken
+  out), is the spotting scope's error in arcminutes across and up the tube. It is
+  kept for each camera as the median of the last 7 nights. If the operator ticks
+  the box, Track moves by it first. A night more than 10′ off replaces the saved
+  values.
+- **The camera's orientation is remembered** for each camera and used before
+  Orient Camera (click-to-recentre, the map). Orient Camera still measures every
+  night and reports how far the camera has turned since, because the clamp's only
+  reference is the USB port's direction.
+
+The find set (`MoonMosaicRehearse --set find`) tests this. It has random cases
+near the start for both cameras, each in focus and 3–8 focuser turns out, with a
+random turn, mirroring and phase. `--images` writes each case's starting view.
+On 2026-12-16 all 24 cases passed. With the Moon in view, Find took 0.3 s; after
+one sweep row, about 20 s; with only a thin crescent's edge in view, about 90 s
+(20 moves).
+
 ## Amendment 3 — the raster searches from the start outward (2026-11-18)
 
 The raster began at the box's bottom corner (−W, −H) and worked up row by row, so
@@ -535,7 +581,7 @@ of the session. The estimates assume the 2026-11-19 search area (±2.8° in azim
 |---|---|---|
 | Connect | 10 s | |
 | Track | 1 s | |
-| Find | 50 s typical, 100 s worst, plus 10 s to converge | 9 rows 0.4° apart, 8.7° of azimuth travel each at 1°/s, 2 s per turnaround. On 2026-11-19 stop-and-shoot searches took 30 s to 2 min each, and several per attempt. |
+| Find | 50 s typical, 100 s worst; the brightest of nine adds 0–90 s (Amendment 2a) | 9 rows 0.4° apart, 8.7° of azimuth travel each at 1°/s, 2 s per turnaround. On 2026-11-19 stop-and-shoot searches took 30 s to 2 min each, and several per attempt. |
 | Camera settings | 10 s auto-set | plus coarse focus by hand: 2–3 min |
 | Orient Camera | 20 s | 6 s drift, the mirror nudge, Undo |
 | Orient Moon | 60 s | to be measured |

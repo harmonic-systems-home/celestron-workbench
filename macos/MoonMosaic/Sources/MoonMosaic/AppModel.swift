@@ -134,6 +134,36 @@ final class AppModel {
     /// The sky the search looks against ("auto": day while the Sun is up,
     /// else a clear night); each has its own trigger (Blob.Sky).
     var searchSky: String { didSet { save() } }
+    /// Track moves by the spotting scope's measured offset first, so Find
+    /// starts on the Moon (2026-12-16). Off after re-mounting the spotting
+    /// scope until Forget, or a new night's value, takes over.
+    var useSpottingOffset: Bool { didSet { save() } }
+    /// Each camera's spotting-scope offsets from recent nights, oldest
+    /// first: [across′, up′].
+    private(set) var spottingOffsets: [String: [[Double]]] { didSet { save() } }
+    /// Each camera's orientation from its last Orient Camera ([a, b, c, d]),
+    /// used until tonight's is measured. The camera sits in a clamp set
+    /// only by eye, so it can be a few degrees out.
+    private var cameraOrientations: [String: [Double]] { didSet { save() } }
+    /// Where the mount pointed when Track was pressed before Find (the
+    /// spotting scope on the Moon): Orient Moon's centre against it is the
+    /// spotting scope's offset.
+    private var trackPointing: MosaicSession.Pointing?
+
+    /// The camera's spotting-scope offset: the median of recent nights.
+    var spottingOffset: (offset: SpottingOffset, spread: Double, nights: Int)? {
+        guard let name = session?.camera.info.name ?? lastCameraName, let list = spottingOffsets[name] else { return nil }
+        let all = list.filter { $0.count == 2 }.map { SpottingOffset(acrossArcmin: $0[0], upArcmin: $0[1]) }
+        return SpottingOffset.median(all).map { ($0.offset, $0.spread, all.count) }
+    }
+    /// The last camera connected, for Settings while disconnected.
+    private var lastCameraName: String? { spottingOffsets.keys.sorted().last }
+
+    func forgetSpottingOffset() {
+        guard let name = session?.camera.info.name ?? lastCameraName else { return }
+        spottingOffsets[name] = nil
+        say("Spotting scope offset forgotten for \(name); the next Orient Moon after Track measures it again.")
+    }
     /// The session's site: a rehearsal of a scene taken elsewhere uses the
     /// scene's (whole-degree) place, so its Sun and Moon match the photo.
     var sessionSite: Site { session?.settings.site ?? Site(latitudeDeg: latitude, longitudeDeg: longitude) }
@@ -339,6 +369,9 @@ final class AppModel {
         testMode = d["testMode"] as? Bool ?? false
         testAltitudeDeg = d["testAltitudeDeg"] as? Double ?? 10
         searchSky = d["searchSky"] as? String ?? "auto"
+        useSpottingOffset = d["useSpottingOffset"] as? Bool ?? true
+        spottingOffsets = d["spottingOffsets"] as? [String: [[Double]]] ?? [:]
+        cameraOrientations = d["cameraOrientations"] as? [String: [Double]] ?? [:]
         sunMinSeparationDeg = d["sunMinSeparationDeg"] as? Double ?? 40
         darkTilesMode = d["darkTilesMode"] as? String ?? "auto"
         tileMovesMode = d["tileMovesMode"] as? String ?? "goto"
@@ -368,7 +401,8 @@ final class AppModel {
             "searchPattern": searchPattern.rawValue, "searchStepDeg": searchStepDeg,
             "searchReachDeg": searchReachDeg, "testMode": testMode, "testAltitudeDeg": testAltitudeDeg, "searchSky": searchSky,
             "sunMinSeparationDeg": sunMinSeparationDeg, "darkTilesMode": darkTilesMode, "tileMovesMode": tileMovesMode,
-            "glowArcsec": glowArcsec,
+            "glowArcsec": glowArcsec, "useSpottingOffset": useSpottingOffset,
+            "spottingOffsets": spottingOffsets, "cameraOrientations": cameraOrientations,
         ]
         do {
             try FileManager.default.createDirectory(
@@ -581,6 +615,15 @@ final class AppModel {
             camera: camera.info.name, scene: simCam?.scene.name)
         saveRunRecord()
         self.session = session
+        trackPointing = nil
+        if let o = cameraOrientations[camera.info.name], o.count == 4 {
+            let m = CameraCalibration(a: o[0], b: o[1], c: o[2], d: o[3])
+            session.priorCalibration = m
+            say(
+                String(
+                    format: "This camera's orientation last time: turned %.1f°, %@, %.3f″/px. Orient Camera measures it again tonight.",
+                    m.rotationDeg, m.mirrored ? "mirrored" : "not mirrored", m.arcsecPerPixel))
+        }
         if camera.camera is SimCamera {
             // The fake sky keys off the real mount position with an off-centre
             // target, so the whole search dry-runs with no scope (ADR 0022).
@@ -913,12 +956,27 @@ final class AppModel {
             trackingWanted = false
             stopFollow()
         } else {
-            guard connected, busy == nil, !testMode else { return }
+            guard connected, busy == nil, !testMode, let session else { return }
             trackingWanted = true
             stopHold()
             let hold = holdTask
+            // Before Find, Track is pressed with the Moon in the spotting
+            // scope: keep where that is, and move by the spotting scope's
+            // offset if it's known.
+            let beforeFind = !flowDone.contains(.find)
+            let offset = beforeFind && useSpottingOffset ? spottingOffset : nil
+            if offset != nil { busy = "Spotting scope offset" }
             Task { @MainActor [weak self] in
                 await hold?.value
+                if beforeFind { self?.trackPointing = try? await session.pointingNow() }
+                if let offset {
+                    do {
+                        try await session.applySpottingOffset(offset.offset)
+                    } catch {
+                        self?.say("Couldn't move by the spotting scope's offset: \(error)")
+                    }
+                    self?.busy = nil
+                }
                 self?.startFollow()
                 self?.say("Tracking the Moon. Nudge with the arrows or the hand controller; Undo goes back.")
             }
@@ -1058,9 +1116,6 @@ final class AppModel {
             let sky = effectiveSky
             found = { Blob.looksLikeMoon($0, sky: sky) }
         }
-        // Automatic acquisition then steps onto the disk (track 2, 2c): the
-        // first frame that passes is often only glow or a sliver of limb.
-        let converge: MosaicSession.Converge? = test ? nil : MosaicSession.Converge()
         let hold = holdTask
         stopHold()
         // The search moves the mount itself: Follow pauses and comes back
@@ -1075,25 +1130,37 @@ final class AppModel {
             await hold?.value
             await follow?.value
             do {
-                let outcome: MosaicSession.SearchOutcome
+                // Find (2026-12-16): no search if the Moon is in view already
+                // (blurred counts); then the brightest of nine gathers it
+                // into the frame for Orient Camera.
+                let inView = test ? nil : try await session.moonInView(found: found)
+                var outcome: MosaicSession.SearchOutcome?
+                if inView == nil {
                 switch pattern {
                 case .spiral:
                     outcome = try await session.searchSpiral(
                         stepDeg: step, reachDeg: reach, referenceAltitudeDeg: refAlt,
-                        converge: converge, found: found, cancelled: cancelled, sighted: sighted)
+                        found: found, cancelled: cancelled, sighted: sighted)
                 case .raster where !test:
                     // Rows as single moves, the video watched (amendment 7).
                     outcome = try await session.searchSweep(
                         halfWidthDeg: reach, halfHeightDeg: reach * 0.6, rowSpacingDeg: 0.4,
-                        converge: converge, found: found, cancelled: cancelled, sighted: sighted)
+                        found: found, cancelled: cancelled, sighted: sighted)
                 case .raster:
                     // A fixed test target: stop-and-shoot, no tracking.
                     outcome = try await session.searchRaster(
                         halfWidthDeg: reach, halfHeightDeg: reach * 0.6, rowSpacingDeg: step,
                         captureStepDeg: step, referenceAltitudeDeg: refAlt,
-                        converge: converge, found: found, cancelled: cancelled, sighted: sighted)
+                        found: found, cancelled: cancelled, sighted: sighted)
                 }
-                await MainActor.run { self?.searchFinished(outcome, byOperator: saw.value) }
+                }
+                var gathered: MosaicSession.GatherOutcome?
+                if !test, !stop.value, inView != nil || outcome?.found == true {
+                    gathered = try await session.gatherOnBrightest(cancelled: cancelled)
+                }
+                await MainActor.run {
+                    self?.searchFinished(outcome, inViewAtStart: inView != nil, gathered: gathered, byOperator: saw.value)
+                }
             } catch {
                 await MainActor.run {
                     self?.say("Search failed: \(error)")
@@ -1103,45 +1170,50 @@ final class AppModel {
         }
     }
 
-    private func searchFinished(_ outcome: MosaicSession.SearchOutcome, byOperator: Bool) {
+    private func searchFinished(
+        _ outcome: MosaicSession.SearchOutcome?, inViewAtStart: Bool, gathered: MosaicSession.GatherOutcome?,
+        byOperator: Bool
+    ) {
         // A recentre superseded this search: it logs and keeps the mount.
         if recentring {
             searchEnded()
             return
         }
-        if byOperator && !outcome.found {
-            say("Marked in view after \(outcome.stops) stops; search stopped.")
-        } else if outcome.found, let b = outcome.blob {
-            if outcome.convergeSteps == 0 && outcome.converged {
-                say(String(format: "Found the Moon after %d stops, on the disk (%.0f%% lit). ", outcome.stops, b.brightFraction * 100))
-            } else if outcome.converged {
-                say(
-                    String(
-                        format: "Found the Moon after %d stops and stepped onto the disk in %d moves (%.0f%% lit).",
-                        outcome.stops, outcome.convergeSteps, b.brightFraction * 100))
-            } else {
-                say(
-                    String(
-                        format: "Sighted the Moon after %d stops but couldn't step onto the disk (%.0f%% lit). Centre it by hand before Here.",
-                        outcome.stops, b.brightFraction * 100))
-            }
+        let stops = outcome?.stops ?? 0
+        let found: Bool
+        if testMode {
+            found = outcome?.found == true
+            say(found ? "Target found after \(stops) stops." : "Search finished (\(stops) stops) without the target.")
+        } else if let g = gathered, g.inView {
+            found = true
+            let how = inViewAtStart ? "The Moon was in view already" : "Found the Moon after \(stops) stops"
+            say(
+                how
+                    + String(format: "; the brightest of nine %@ (light %.1f).", g.offsetArcsec == [0, 0] ? "kept it there" : "moved onto more of it", g.flux)
+                    + " Focus now (Camera & coarse focus), then press Focused: Orient.")
         } else {
-            say("Search finished (\(outcome.stops) stops) without a clear target.")
+            found = false
+            if inViewAtStart || outcome?.found == true {
+                say("Sighted the Moon, but the brightest of nine found no Moon in its frames. Check the view and press Find again.")
+            } else if byOperator {
+                say("Marked in view after \(stops) stops, but no Moon in the frame; search stopped.")
+            } else {
+                say("Find: no Moon after \(stops) stops; back where it started. Check the spotting scope, then Find again.")
+            }
         }
-        // Only a search that ended on the disk counts as found (and ties the
-        // encoders to the sky); a sighting it couldn't step onto doesn't.
-        let found = outcome.found && outcome.converged
         if flowActive == .find { flowActive = nil }
         if found { flowDone.insert(.find) }
         logStepTime(.find, Date().timeIntervalSince(searchStarted), ok: found)
         recordStep("Find", started: searchStarted, ok: found, estimate: FlowStep.find.estimateSeconds)
         searchEnded()
-        if resumeFollowAfterSearch {
-            resumeFollowAfterSearch = false
-            startFollow()
+        resumeFollowAfterSearch = false
+        // Tracking on after every Find, found or not (2026-12-15: failed
+        // ones left the mount still and the Moon drifted away).
+        if !testMode {
+            trackingWanted = true
+            if !following { startFollow() }
         }
-        // Landing on the disk ties the encoders to the sky: Here happens by
-        // itself (amendment 7: no separate Here step).
+        // In view ties the encoders to the sky: Here happens by itself.
         if found && !testMode { here() }
     }
     private var resumeFollowAfterSearch = false
@@ -1363,11 +1435,74 @@ final class AppModel {
     }
 
     func calibrate() {
-        perform("Orienting the camera", step: .orientCamera) { try await $0.orientCamera() }
+        perform("Orienting the camera", step: .orientCamera) { [weak self] s in
+            let o = try await s.orientCamera()
+            await self?.oriented(o.calibration, camera: s.camera.info.name)
+        }
     }
 
     func findCentre() {
-        perform("Finding the centre", step: .orientMoon, resumeHold: true) { try await $0.findCentre() }
+        perform("Finding the centre", step: .orientMoon, resumeHold: true) { [weak self] s in
+            try await s.findCentre()
+            await self?.centred(s)
+        }
+    }
+
+    /// After coarse focus (2026-12-16): Orient Camera, then Orient Moon.
+    func orientAfterFocus() {
+        flowDone.insert(.cameraSettings)
+        perform("Orienting the camera, then finding the centre", step: .orientCamera, resumeHold: true) { [weak self] s in
+            let o = try await s.orientCamera()
+            await self?.oriented(o.calibration, camera: s.camera.info.name)
+            await MainActor.run {
+                self?.flowDone.insert(.orientCamera)
+                self?.flowActive = .orientMoon
+            }
+            try await s.findCentre()
+            await self?.centred(s)
+            await MainActor.run { self?.flowDone.insert(.orientMoon) }
+        }
+    }
+
+    /// Orient Camera's result: remembered for this camera, and compared with
+    /// last time's (the clamp has no reference but the USB port's direction).
+    private func oriented(_ m: CameraCalibration, camera name: String) {
+        if let o = cameraOrientations[name], o.count == 4 {
+            let last = CameraCalibration(a: o[0], b: o[1], c: o[2], d: o[3])
+            let turn = remainder(m.rotationDeg - last.rotationDeg, 360)
+            say(
+                String(format: "The camera is turned %+.1f° from last time", turn)
+                    + (m.mirrored != last.mirrored ? "; mirroring changed (the diagonal?)." : "."))
+        }
+        cameraOrientations[name] = [m.a, m.b, m.c, m.d]
+    }
+
+    /// Orient Moon's result: the spotting scope's offset, once per Track
+    /// pressed before Find.
+    private func centred(_ session: MosaicSession) async {
+        guard let from = trackPointing, let to = try? await session.pointingNow() else { return }
+        trackPointing = nil
+        let o = session.spottingOffset(from: from, to: to)
+        let name = session.camera.info.name
+        var list = spottingOffsets[name] ?? []
+        if let saved = spottingOffset,
+            hypot(o.acrossArcmin - saved.offset.acrossArcmin, o.upArcmin - saved.offset.upArcmin) > 10
+        {
+            say(
+                String(
+                    format: "The spotting scope seems to have moved: tonight %.1f′ across, %.1f′ up against %.1f′, %.1f′ saved. Kept tonight's; the old values set aside.",
+                    o.acrossArcmin, o.upArcmin, saved.offset.acrossArcmin, saved.offset.upArcmin))
+            list = []
+        }
+        list.append([o.acrossArcmin, o.upArcmin])
+        spottingOffsets[name] = Array(list.suffix(7))
+        if let m = spottingOffset {
+            say(
+                String(
+                    format: "Spotting scope offset tonight: %.1f′ across, %.1f′ up; saved: %.1f′, %.1f′ from %d night%@ (±%.1f′).",
+                    o.acrossArcmin, o.upArcmin, m.offset.acrossArcmin, m.offset.upArcmin, m.nights,
+                    m.nights == 1 ? "" : "s", m.spread))
+        }
     }
 
     /// Auto-set (step 4): exposure and gain from the frame in view (best
@@ -1413,21 +1548,15 @@ final class AppModel {
         start(tiles: tiles)
     }
 
-    /// When the operator was warned that planning has no centre fit; a
-    /// second press soon after plans around Here anyway.
-    private var uncentredPlanWarnedAt: Date?
 
     func makePlan() {
         guard let session else { return }
-        let confirmed = uncentredPlanWarnedAt.map { Date().timeIntervalSince($0) < 30 } ?? false
-        if session.centreFit == nil && !confirmed {
-            uncentredPlanWarnedAt = Date()
-            say(
-                "Find centre hasn't succeeded: the plan would be centred on Here, which may be off the Moon's centre (on 2026-11-17 it put the grid 3 rows high). Run 3 Find centre, or press Plan again within 30 s to plan around Here anyway."
-            )
+        // Only round a found centre (2026-12-16): a plan round Here alone
+        // was off the Moon's centre (2026-11-17: 3 rows high).
+        if session.centreFit == nil {
+            say("Plan needs the Moon's centre: run Orient Moon (or Focused: Orient) first.")
             return
         }
-        uncentredPlanWarnedAt = nil
         do {
             try session.makePlan(allowWithoutCentre: true)
             // Tiles picked for Redo belong to the last plan: their ids mean

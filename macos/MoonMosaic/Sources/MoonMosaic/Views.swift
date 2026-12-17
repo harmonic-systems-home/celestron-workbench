@@ -328,6 +328,10 @@ struct ContentView: View {
                     button("Auto exposure", enabled: model.connected && idle) { model.autoSetExposure() }
                 }
                 row {
+                    button("Focused: Orient", enabled: model.connected && idle) { model.orientAfterFocus() }
+                        .help("After coarse focus: Orient Camera, then Orient Moon")
+                }
+                row {
                     button("Orient Camera", enabled: model.connected && idle) { model.calibrate() }
                     button(model.centreFound ? "Orient Moon ✓" : "Orient Moon", enabled: model.calibrated && idle) {
                         model.findCentre()
@@ -353,7 +357,8 @@ struct ContentView: View {
                 }
                 .help(model.centreFound ? "" : "After Orient Moon: the features are placed from the Moon's centre")
                 row {
-                    button("Plan", enabled: model.calibrated && idle) { model.makePlan() }
+                    button("Plan", enabled: model.centreFound && idle) { model.makePlan() }
+                        .help(model.centreFound ? "" : "After Orient Moon: the plan is placed round the Moon's centre")
                     button("Start", enabled: model.plan != nil && idle) { model.start() }
                     button(
                         model.darkTiles > 0 ? "Earthshine (\(model.darkTiles))" : "Earthshine",
@@ -435,10 +440,10 @@ struct ContentView: View {
             }
             row {
                 button(
-                    model.searching ? "Searching…" : "Search",
+                    model.searching ? "Finding…" : "Find",
                     enabled: model.connected && model.busy == nil && !model.searching
                 ) { model.startSearch() }
-                .help("Get close with the spotting scope, then search for the Moon")
+                .help("With the Moon in the spotting scope: searches only if it isn't in view, then moves onto the most of it")
                 button("I see it", enabled: model.searching) { model.sawIt() }
                 button("Stop search", enabled: model.searching) { model.stopSearch() }
             }
@@ -1111,6 +1116,19 @@ struct SettingsView: View {
                 TextField("Survey gain", value: $model.surveyGain, format: .number)
                 Text("Long enough for earthshine to show above the sky; the sunlit part can saturate.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Spotting scope") {
+                Toggle("Correct Track's aim by the spotting scope's offset", isOn: $model.useSpottingOffset)
+                if let o = model.spottingOffset {
+                    Text(
+                        String(
+                            format: "%.1f′ across, %.1f′ up · from %d night%@ · spread ±%.1f′", o.offset.acrossArcmin,
+                            o.offset.upArcmin, o.nights, o.nights == 1 ? "" : "s", o.spread))
+                    Button("Forget it (the spotting scope was re-mounted or realigned)") { model.forgetSpottingOffset() }
+                } else {
+                    Text("Not measured yet: centre the Moon in the spotting scope, press Track, then Find and Orient Moon.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Search (ADR 0022)") {
                 Picker("Pattern", selection: $model.searchPattern) {

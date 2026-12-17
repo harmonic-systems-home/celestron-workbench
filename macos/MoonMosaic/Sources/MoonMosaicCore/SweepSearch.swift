@@ -6,8 +6,8 @@ import Foundation
 /// so rows can be ~0.4° apart; at 1°/s a 2 ms exposure smears about 7″, and
 /// at video rates the disk spans many frames. Every frame is checked; on a
 /// sighting the mount stops, goes back to where that frame was taken (from
-/// the sweep's own path: its start, its rate and the frame's time) and
-/// converges onto the disk. Tracking under the sweep makes the pattern ride
+/// the sweep's own path: its start, its rate and the frame's time). Find's
+/// 3×3 then gathers the Moon into the frame. Tracking under the sweep makes the pattern ride
 /// on the Moon. Rows run back and forth from the start's row outward.
 extension MosaicSession {
     /// The share of the frame lit for the Moon to count as in view already.
@@ -16,7 +16,6 @@ extension MosaicSession {
     public func searchSweep(
         halfWidthDeg: Double, halfHeightDeg: Double, rowSpacingDeg: Double = 0.4,
         speedDegS: Double = 1.0,
-        converge: Converge? = nil,
         found: @escaping @Sendable (Blob.Found?) -> Bool,
         cancelled: @escaping @Sendable () -> Bool = { false },
         sighted: @escaping @Sendable () -> Bool = { false }
@@ -53,14 +52,8 @@ extension MosaicSession {
         if let b = inView, found(b), b.brightFraction >= Self.inViewLitFraction {
             onEvent(.message("Sweep: the Moon is in view already; no search needed."))
             markOnMoon(p0, at: searchStart)
-            if let converge, calibration != nil {
-                let outcome = try await convergeOnDisk(from: b, converge, cancelled)
-                try? trackMoon0()
-                return SearchOutcome(
-                    found: true, atAzAltDeg: outcome.atAzAltDeg, blob: outcome.blob, stops: 0,
-                    converged: outcome.converged, convergeSteps: outcome.convergeSteps)
-            }
-            return SearchOutcome(found: true, atAzAltDeg: p0, blob: b, stops: 0, converged: true)
+            try? trackMoon0()
+            return SearchOutcome(found: true, atAzAltDeg: p0, blob: b, stops: 0)
         }
 
         // Rows: the start's row, then alternately above and below.
@@ -271,20 +264,13 @@ extension MosaicSession {
                 continue
             }
             if let p = try? await freshPosition() { markOnMoon(p, at: clock()) }
-            // Before Orient camera nothing knows which way the image turns, so
-            // stepping further would only be guessing (2026-11-20: 13 guessed
-            // steps, then lost). In view, near the disk's middle, is enough.
-            guard let converge, calibration != nil else {
-                onEvent(.message("Sweep: the Moon is in view."))
-                return SearchOutcome(
-                    found: true, atAzAltDeg: try? await freshPosition(), blob: seen, stops: sweeps, converged: true)
-            }
-            var outcome = try await convergeOnDisk(from: seen, converge, cancelled)
-            try trackMoon()
-            outcome = SearchOutcome(
-                found: true, atAzAltDeg: outcome.atAzAltDeg, blob: outcome.blob, stops: sweeps,
-                converged: outcome.converged, convergeSteps: outcome.convergeSteps)
-            return outcome
+            onEvent(.message("Sweep: the Moon is in view."))
+            return SearchOutcome(found: true, atAzAltDeg: try? await freshPosition(), blob: seen, stops: sweeps)
+        }
+        // Nothing: back to the start, where the spotting scope had the Moon.
+        if sweeps > 0 {
+            try? await goto([0, 0])
+            onEvent(.message("Sweep: nothing found; back at the start."))
         }
         try? trackMoon()
         return SearchOutcome(found: false, atAzAltDeg: try? await freshPosition(), blob: nil, stops: sweeps)

@@ -45,14 +45,13 @@ func sweepSearchFindsTheMoonFromStreamingVideo() async throws {
     }
     let t0 = Date()
     let outcome = try await session.searchSweep(
-        halfWidthDeg: 2, halfHeightDeg: 1.2, converge: MosaicSession.Converge(),
+        halfWidthDeg: 2, halfHeightDeg: 1.2,
         found: { Blob.looksLikeMoon($0) })
     let ended = camera.pointing
     try? mount.stopTracking()
     let took = Date().timeIntervalSince(t0)
-    print("SWEEP took \(Int(took)) s, \(outcome.stops) rows, converged \(outcome.converged)")
+    print("SWEEP took \(Int(took)) s, \(outcome.stops) rows")
     #expect(outcome.found)
-    #expect(outcome.converged)
     let p = ended
     #expect(hypot(p.x, p.y) < 600, "ended \(p) from the Moon's centre")
 }

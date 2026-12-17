@@ -229,3 +229,27 @@ func movingThePointingMovesTheImageAsTheOpticsSay(diagonal: Bool, barlow: Double
     #expect(!Blob.looksLikeMoon(dark, sky: .clearNight))
     #expect(Blob.looksLikeMoon(moon, sky: .clearNight), "\(String(describing: moon.map { ($0.smoothPeak, $0.litAbove(8)) }))")
 }
+
+/// Find's view of a frame (2026-12-16): the share lit, and whether it is in
+/// focus, for both cameras, the Moon wholly in view and at the limb.
+@Test(arguments: [SimSensor.asi482mc, SimSensor.asi662mc])
+func findTellsASharpFrameFromABlurredOne(sensor: SimSensor) throws {
+    let scene = MoonScene.synthetic(size: 768, phaseAngleDeg: 40, brightLimbDeg: 90)
+    for (pointing, minLit) in [((0.0, 0.0), 0.6), ((1100.0, 0.0), 0.1)] {
+        var views: [MosaicSession.View] = []
+        for start in [0.0, -6.0] {
+            let c = SimCamera(
+                optics: SimOptics(focalLengthMm: 2032, sensor: sensor), scene: scene,
+                focuser: SimFocuser(bestTurns: 0, startTurns: start))
+            c.moonRadiusArcsec = 930
+            c.pointing = pointing
+            try c.configure(exposureUs: 2000, gain: 100)
+            try c.start()
+            views.append(MosaicSession.view(try #require(try c.frame(timeoutMs: 1000)), arcsecPerPixel: c.optics.arcsecPerPixel))
+        }
+        print("VIEW \(sensor.name) \(pointing): \(views[0].description) / \(views[1].description)")
+        #expect(views[0].sharp, "in focus at \(pointing): \(views[0].description)")
+        #expect(!views[1].sharp, "6 turns out at \(pointing): \(views[1].description)")
+        #expect(views[0].lit >= minLit, "\(views[0].description)")
+    }
+}

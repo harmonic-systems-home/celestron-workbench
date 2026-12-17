@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 
 /// A seeded generator for repeatable scenarios.
 public struct SeededGenerator: RandomNumberGenerator {
@@ -109,6 +111,10 @@ public enum Rehearsal {
         /// on the sky): a mount not level (2026-11-20, first night: 1–2″/s).
         public var slideX = 0.0
         public var slideY = 0.0
+        /// The focuser's knob this many turns from best focus at the start
+        /// (25″ of blur a turn); the operator focuses after Find. Nil or 0:
+        /// in focus.
+        public var defocusTurns: Double?
 
         /// A test set's scenario: the seed sets the rest (where the Moon is,
         /// the seeing).
@@ -139,6 +145,22 @@ public enum Rehearsal {
             let angle = Double.random(in: 0..<(2 * .pi), using: &g)
             let size = Double.random(in: 0...2.5, using: &g)
             (slideX, slideY) = (size * cos(angle), size * sin(angle))
+        }
+
+        /// A Find test case (2026-12-16): the Moon near the start, from wholly
+        /// in view to just out of it, so the cases cover a sighting of the
+        /// whole disk, the thick part, a crescent's tip, a sliver of limb
+        /// and nothing at all; the camera turned and mirrored at random.
+        public static func findCase(seed: UInt64, camera: CameraModel, defocusTurns: Double) -> Scenario {
+            var s = Scenario(seed: seed)
+            var g = SeededGenerator(seed &* 7919 &+ 17)
+            s.camera = camera
+            let angle = Double.random(in: 0..<(2 * .pi), using: &g)
+            let distance = Double.random(in: 0...0.55, using: &g)
+            (s.moonOffsetAz, s.moonOffsetAlt) = (distance * cos(angle), distance * sin(angle))
+            s.phase = Phase.allCases.randomElement(using: &g)
+            s.defocusTurns = defocusTurns
+            return s
         }
     }
 
@@ -187,7 +209,8 @@ public enum Rehearsal {
         _ scenario: Scenario, site siteIn: Site = Site(latitudeDeg: 40, longitudeDeg: -100), speed: Double = 5,
         limbCheckAfter: Double = 0, startAfter: Double = 0, recentreAtStart: Bool = true,
         residual: (x: Double, y: Double) = (0, 0), centreCheckSeconds: Double? = nil,
-        tiles: Int = 2, folder: URL? = nil, log: @escaping @Sendable (String) -> Void = { _ in }
+        tiles: Int = 2, folder: URL? = nil, startImages: (folder: URL, name: String)? = nil,
+        log: @escaping @Sendable (String) -> Void = { _ in }
     ) async -> Result {
         var loaded: MoonScene?
         if let path = scenario.scenePath {
@@ -230,9 +253,10 @@ public enum Rehearsal {
             optics.cameraRotationDeg = scenario.cameraRotationDeg
             let truthOptics = optics
             let phase = Ephemeris.phase(at: clock(), from: site)
+            let defocus = scenario.defocusTurns ?? 0
             let camera = SimCamera(
                 optics: optics, scene: loaded ?? MoonScene.synthetic(size: 768, phaseAngleDeg: phase.phaseAngleDeg),
-                seed: scenario.seed)
+                focuser: SimFocuser(bestTurns: 0, startTurns: -defocus), seed: scenario.seed)
             if loaded?.info.level == true {
                 camera.sceneRotationDeg = 0
             } else if camera.alignNorth(toDeg: Ephemeris.moonNorthFromZenithDeg(at: clock(), from: site)) == false {
@@ -302,6 +326,23 @@ public enum Rehearsal {
                 )
             }
             defer { try? mount.stopTracking() }
+            // What the camera sees at the start, in focus and as set (the
+            // Find test images, 2026-12-16).
+            if let startImages {
+                try camera.configure(exposureUs: settings.exposureUs, gain: settings.gain)
+                try camera.start()
+                let asSet = camera.render(at: Date())
+                let focuser = camera.focuser
+                let back = focuser.turns
+                focuser.turn(by: focuser.bestTurns - back)
+                let sharp = camera.render(at: Date())
+                focuser.turn(by: back - focuser.turns)
+                camera.stop()
+                try writeGreyPNG(sharp, to: startImages.folder.appendingPathComponent("\(startImages.name)-focused.png"))
+                if defocus != 0 {
+                    try writeGreyPNG(asSet, to: startImages.folder.appendingPathComponent("\(startImages.name)-defocused.png"))
+                }
+            }
 
             /// How far the model's centre is from the true centre (″): where
             /// the model says the camera points against the centre, less
@@ -337,15 +378,32 @@ public enum Rehearsal {
             }
             guard
                 await step("Find", {
+                    // As the app's Find: the search only if the Moon isn't in
+                    // view, then the brightest of nine.
                     let sky: Blob.Sky = scenario.daytime ? .day : .clearNight
-                    let o = try await session.searchSweep(
-                        halfWidthDeg: 2, halfHeightDeg: 1.2, converge: MosaicSession.Converge(),
-                        found: { Blob.looksLikeMoon($0, sky: sky) })
-                    guard o.found, o.converged else { throw MosaicError(description: "not found (\(o.stops) rows)") }
+                    let found: @Sendable (Blob.Found?) -> Bool = { Blob.looksLikeMoon($0, sky: sky) }
+                    session.searchFollowsMoon = true
+                    var note = "in view at the start"
+                    if try await session.moonInView(found: found) == nil {
+                        let o = try await session.searchSweep(halfWidthDeg: 2, halfHeightDeg: 1.2, found: found)
+                        guard o.found else { throw MosaicError(description: "not found (\(o.stops) rows)") }
+                        note = "\(o.stops) rows"
+                    }
+                    let g = try await session.gatherOnBrightest()
+                    guard g.inView else { throw MosaicError(description: "\(note); the nine lost it") }
                     let p = camera.pointing
-                    return String(format: "%d rows; ended %.0f″ from the centre", o.stops, hypot(p.x, p.y))
+                    return String(
+                        format: "%@; nine: %d moves, light %.1f → %.1f, %@; ended %.0f″ from the centre", note, g.moves,
+                        g.startFlux, g.flux, g.view.description, hypot(p.x, p.y))
                 })
             else { return Result(scenario: scenario, steps: steps) }
+            if defocus != 0 {
+                // The operator focuses by hand.
+                _ = await step("Focus", {
+                    camera.focuser.turn(by: camera.focuser.bestTurns - camera.focuser.turns)
+                    return nil
+                })
+            }
             guard await step("Here", { try await session.markHere(); return nil }) else {
                 return Result(scenario: scenario, steps: steps)
             }
@@ -462,4 +520,28 @@ public enum Rehearsal {
         }
         return Result(scenario: scenario, steps: steps)
     }
+}
+
+/// A raw frame (a colour sensor's Bayer mosaic) as a half-size grey PNG:
+/// each 2×2 cell averaged.
+func writeGreyPNG(_ f: Frame, to url: URL) throws {
+    let (w, h) = (f.width / 2, f.height / 2)
+    var grey = [UInt8](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let i = 2 * y * f.width + 2 * x
+            let sum = Int(f.pixels[i]) + Int(f.pixels[i + 1]) + Int(f.pixels[i + f.width]) + Int(f.pixels[i + f.width + 1])
+            grey[y * w + x] = UInt8(sum / 4)
+        }
+    }
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    guard let provider = CGDataProvider(data: Data(grey) as CFData),
+        let image = CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0), provider: provider,
+            decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+        let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
+    else { throw MosaicError(description: "Couldn't write \(url.lastPathComponent).") }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw MosaicError(description: "Couldn't write \(url.lastPathComponent).") }
 }

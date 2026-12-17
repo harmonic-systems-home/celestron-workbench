@@ -9,6 +9,14 @@ import MoonMosaicCore
 //       [--camera 662|482|both] [--start-after S [--no-recentre]]
 //   swift run -c release MoonMosaicRehearse --set phases [--rotations 30,210] [--camera 662|482|both] [--phase "waxing crescent"] ...
 //
+//   swift run -c release MoonMosaicRehearse --set find [first-seed] [count] [--camera both] [--images dir]
+//
+// The find set (2026-12-16): for each seed and camera, the Moon near the start
+// (wholly in view to just out of it), the camera turned and mirrored at
+// random, run once in focus and once far out of focus (3–8 turns, 75–200″
+// of blur; the operator focuses after Find). --images writes what the camera
+// sees at the start of each case, in focus and out.
+//
 // The phases set: each major phase (waxing crescent to waning crescent, full
 // included) × direct and mirrored (diagonal) × each rotation × each camera.
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -41,7 +49,16 @@ let cameras: [Rehearsal.CameraModel] =
     default: [.asi662mc]
     }
 var scenarios: [Rehearsal.Scenario] = []
-if option("--set") == "phases" {
+if option("--set") == "find" {
+    for seed in first..<(first + UInt64(count)) {
+        for camera in cameras {
+            var g = SeededGenerator(seed &* 104_729)
+            let turns = Double.random(in: 3...8, using: &g) * (Bool.random(using: &g) ? 1 : -1)
+            scenarios.append(.findCase(seed: seed, camera: camera, defocusTurns: 0))
+            scenarios.append(.findCase(seed: seed, camera: camera, defocusTurns: turns))
+        }
+    }
+} else if option("--set") == "phases" {
     let rotations = (option("--rotations") ?? "30,210").split(separator: ",").compactMap { Double($0) }
     var seed = first
     for camera in cameras {
@@ -99,14 +116,17 @@ for s in scenarios {
     let seed = s.seed
     print(
         String(
-            format: "seed %llu: %@%@, camera %.0f°%@, Moon %.2f°, %.2f° off, seeing %.1f″, slide (%.1f, %.1f)″/s", seed,
+            format: "seed %llu: %@%@, camera %.0f°%@, Moon %.2f°, %.2f° off, seeing %.1f″, slide (%.1f, %.1f)″/s%@", seed,
             s.camera == .asi482mc ? "ASI482MC" : "ASI662MC", s.phase.map { ", " + $0.rawValue } ?? "",
-            s.cameraRotationDeg, s.diagonal ? " (diagonal)" : "", s.moonOffsetAz, s.moonOffsetAlt, s.seeingArcsec, s.slideX, s.slideY))
-    let dir = keep?.appendingPathComponent("seed-\(seed)-\(s.camera.rawValue)")
+            s.cameraRotationDeg, s.diagonal ? " (diagonal)" : "", s.moonOffsetAz, s.moonOffsetAlt, s.seeingArcsec, s.slideX, s.slideY,
+            (s.defocusTurns ?? 0) != 0 ? String(format: ", %.1f turns out of focus", s.defocusTurns!) : ""))
+    let focus = (s.defocusTurns ?? 0) != 0 ? "-defocused" : ""
+    let dir = keep?.appendingPathComponent("seed-\(seed)-\(s.camera.rawValue)\(focus)")
+    let images = option("--images").map { (folder: URL(fileURLWithPath: $0), name: "seed-\(seed)-\(s.camera.rawValue)") }
     if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
     let r = await Rehearsal.run(s, speed: speed, limbCheckAfter: option("--limb-check").flatMap(Double.init) ?? 0,
         startAfter: option("--start-after").flatMap(Double.init) ?? 0, recentreAtStart: !args.contains("--no-recentre"),
-        residual: residual, centreCheckSeconds: option("--centre-check").flatMap(Double.init), tiles: tiles, folder: dir, log: { if verbose { print("    \($0)") } })
+        residual: residual, centreCheckSeconds: option("--centre-check").flatMap(Double.init), tiles: tiles, folder: dir, startImages: images, log: { if verbose { print("    \($0)") } })
     for step in r.steps {
         print(String(format: "  %@ %-14@ %6.1f s  %@", step.ok ? "ok  " : "FAIL", step.name, step.seconds, step.note ?? ""))
     }

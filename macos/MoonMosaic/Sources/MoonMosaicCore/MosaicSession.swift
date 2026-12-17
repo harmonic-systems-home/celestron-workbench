@@ -186,7 +186,7 @@ public final class MosaicSession: @unchecked Sendable {
 
     /// The sky offset that brings the point at `pixel` (from the frame's
     /// centre) to the centre: calibrated, or the focal-length guess.
-    public func panSky(for pixel: PixelOffset) -> SkyOffset { sky(for: pixel, searchOrientation) }
+    public func panSky(for pixel: PixelOffset) -> SkyOffset { sky(for: pixel) }
     public private(set) var settings: MosaicSettings
     public internal(set) var here: Here?
     public internal(set) var calibration: CameraCalibration?
@@ -200,10 +200,12 @@ public final class MosaicSession: @unchecked Sendable {
     /// Every survey cell, from the Moon's centre in units of its radius, and
     /// whether it was sunlit (for the rotation check).
     private var surveyCells: [(x: Double, y: Double, lit: Bool)] = []
-    /// The image orientation a converging search found works before a
-    /// calibration (the guess can be mirrored by a star diagonal). Recentre
-    /// uses it too.
-    public private(set) var searchOrientation: SearchOrientation = .asGuessed
+    /// This camera's orientation from an earlier night (Orient Camera's,
+    /// remembered by the app), used until tonight's is measured: for
+    /// click-to-recentre and the map before Orient Camera. The camera sits
+    /// in a clamp with nothing but the USB port to set it by, so it can be
+    /// a few degrees out; Orient Camera always measures afresh.
+    public var priorCalibration: CameraCalibration?
     public private(set) var plan: MosaicPlan?
     /// The dark tiles not yet done, for an earthshine pass.
     public var darkTilesToDo: [Int] {
@@ -265,12 +267,10 @@ public final class MosaicSession: @unchecked Sendable {
     /// before one the focal-length guess turned as the search found it.
     public var imageMap: CameraCalibration {
         if let calibration { return calibration }
-        let (f, s) = (searchOrientation.flips, scaleGuess)
-        // sky = (p.x·s, −p.y·s) with p = apply(image); inverted.
-        if searchOrientation.swapsAxes {
-            return CameraCalibration(a: 0, b: -f.y / s, c: f.x / s, d: 0)
-        }
-        return CameraCalibration(a: f.x / s, b: 0, c: 0, d: -f.y / s)
+        if let priorCalibration { return priorCalibration }
+        // sky = (p.x·s, −p.y·s), inverted: the camera square to the sky.
+        let s = scaleGuess
+        return CameraCalibration(a: 1 / s, b: 0, c: 0, d: -1 / s)
     }
 
     /// Where the mount's `axes` (azimuth, altitude axis degrees) point at
@@ -629,53 +629,6 @@ public final class MosaicSession: @unchecked Sendable {
         public let blob: Blob.Found?
         /// Stops visited (gotos issued).
         public let stops: Int
-        /// Converging (`Converge`): whether it ended with the frame on the
-        /// lit disk, and the gotos it took (each a bounded step).
-        public var converged: Bool = false
-        public var convergeSteps: Int = 0
-    }
-
-    /// Converging onto the disk after the first sighting (track 2, 2c). The
-    /// first frame that passes `found` is often only the Moon's glow or a
-    /// sliver of limb along one edge; stopping there leaves Here — and the
-    /// plan centred on it — off the disk. Converging re-centres on the bright
-    /// region's centroid (at a sighting it sits at the frame's edge, towards
-    /// the Moon) in bounded steps until the frame is on the lit disk.
-    public struct Converge: Sendable {
-        /// "Lit" here means above this fraction of the frame's peak: low
-        /// enough that maria count against a bright crater (at 30% they
-        /// don't, and a frame wholly on the disk reads half lit), high above
-        /// the black sky.
-        public var litThresholdFraction: Double = 0.15
-        /// The frame counts as on the disk at this lit fraction…
-        public var onDiskFraction: Double = 0.8
-        /// …or at this lower fraction with the lit region's centroid within
-        /// `centredFraction` of the frame's short side from the centre.
-        public var centredOnDiskFraction: Double = 0.5
-        public var centredFraction: Double = 0.1
-        /// …or at this fraction wherever the centroid is: well onto the lit
-        /// Moon (a limb sliver or glow is ≤ ~20%), and as much as a
-        /// crescent allows. 2026-12-15, a 6-day crescent on the ASI482MC:
-        /// the lit band was about the frame's height, every frame along it
-        /// read 0.6–0.7 with the centroid 200–300 px off, and the search
-        /// gave up on a Moon in plain view. Find centre does the rest.
-        public var litPartFraction: Double = 0.55
-        /// A step that brings the centroid closer still counts as a gain
-        /// when the lit share drops by no more than this (2026-12-15: 0.66
-        /// → 0.63 with the centroid 114 px closer was called a loss).
-        public var gainTolerance: Double = 0.05
-        /// At most this many steps, each at most `maxStepFrames` of the
-        /// frame's short side, and never further than `maxTravelDeg` (sky)
-        /// from the sighting.
-        public var maxSteps: Int = 24
-        public var maxStepFrames: Double = 1.0
-        /// Each step moves at least this much of the short side. Near the
-        /// limb the lit centroid sits close to the centre, so a step to it
-        /// alone was too small to gain anything (2026-11-19: stuck at 62%).
-        public var minStepFrames: Double = 0.25
-        public var maxTravelDeg: Double = 1.0
-
-        public init() {}
     }
 
     /// Walks an expanding spiral from the current position (ADR 0022), a frame
@@ -687,14 +640,13 @@ public final class MosaicSession: @unchecked Sendable {
     @discardableResult
     public func searchSpiral(
         stepDeg: Double, reachDeg: Double, referenceAltitudeDeg: Double? = nil,
-        converge: Converge? = nil,
         found: @escaping @Sendable (Blob.Found?) -> Bool,
         cancelled: @escaping @Sendable () -> Bool = { false },
         sighted: @escaping @Sendable () -> Bool = { false }
     ) async throws -> SearchOutcome {
         let spiral = SpiralSearch(stepDeg: stepDeg, reachDeg: reachDeg)
         return try await walk(
-            spiral.steps.map { ($0.azDeg, $0.altDeg) }, referenceAltitudeDeg, converge, found,
+            spiral.steps.map { ($0.azDeg, $0.altDeg) }, referenceAltitudeDeg, found,
             cancelled, sighted)
     }
 
@@ -707,7 +659,6 @@ public final class MosaicSession: @unchecked Sendable {
     public func searchRaster(
         halfWidthDeg: Double, halfHeightDeg: Double, rowSpacingDeg: Double, captureStepDeg: Double,
         referenceAltitudeDeg: Double? = nil,
-        converge: Converge? = nil,
         found: @escaping @Sendable (Blob.Found?) -> Bool,
         cancelled: @escaping @Sendable () -> Bool = { false },
         sighted: @escaping @Sendable () -> Bool = { false }
@@ -729,16 +680,16 @@ public final class MosaicSession: @unchecked Sendable {
                 if !seen(o) { offsets.append(o) }
             }
         }
-        return try await walk(offsets, referenceAltitudeDeg, converge, found, cancelled, sighted)
+        return try await walk(offsets, referenceAltitudeDeg, found, cancelled, sighted)
     }
 
     /// Shared drive: arm, open the camera, goto each offset (from the start)
-    /// in turn, and check the frame's brightest blob; then, with `converge`,
-    /// step onto the disk.
+    /// in turn, and check the frame's brightest blob. Ends at the first
+    /// sighting (Find's 3×3 then gathers the Moon into the frame), or, with
+    /// nothing found, back at the start: where the spotting scope had it.
     private func walk(
         _ offsets: [(Double, Double)],
         _ referenceAltitudeDeg: Double?,
-        _ converge: Converge?,
         _ found: @escaping @Sendable (Blob.Found?) -> Bool,
         _ cancelled: @escaping @Sendable () -> Bool,
         _ sighted: @escaping @Sendable () -> Bool = { false }
@@ -792,7 +743,7 @@ public final class MosaicSession: @unchecked Sendable {
         for (dAz, dAlt) in offsets {
             if cancelled() { break }
             if sighted() {
-                return try await backtrack(history, stops: stops, converge, cancelled)
+                return try await backtrack(history, stops: stops, cancelled)
             }
             // A search move is lean: a straight goto (no anti-backlash
             // overshoot — the search doesn't need backlash precision) and no
@@ -825,18 +776,17 @@ public final class MosaicSession: @unchecked Sendable {
                 ])
             if found(blob), let blob {
                 onEvent(.message("Search: target in view after \(stops) stops."))
-                guard let converge else {
-                    return SearchOutcome(found: true, atAzAltDeg: pos, blob: blob, stops: stops)
-                }
-                var outcome = try await convergeOnDisk(from: blob, converge, cancelled)
-                outcome = SearchOutcome(
-                    found: true, atAzAltDeg: outcome.atAzAltDeg ?? pos, blob: outcome.blob,
-                    stops: stops, converged: outcome.converged,
-                    convergeSteps: outcome.convergeSteps)
-                return outcome
+                return SearchOutcome(found: true, atAzAltDeg: pos, blob: blob, stops: stops)
             }
         }
-        if sighted() { return try await backtrack(history, stops: stops, converge, cancelled) }
+        if sighted() { return try await backtrack(history, stops: stops, cancelled) }
+        // Nothing: back to the start, where the Moon is by the spotting scope
+        // (2026-12-15: failed searches left the mount wherever they ended).
+        if stops > 0 {
+            let d = drift(clock().addingTimeInterval(0.5))
+            try? await searchGoTo(az: start[0] + d.0, alt: start[1] + d.1)
+            onEvent(.message("Search: nothing found; back at the start."))
+        }
         return SearchOutcome(
             found: false, atAzAltDeg: try? await freshPosition(), blob: nil, stops: stops)
     }
@@ -853,9 +803,9 @@ public final class MosaicSession: @unchecked Sendable {
     /// notices, the mount has gone on to the next stop and the target can be
     /// out of view, so go back: to the best of the last few stops, then, if
     /// that frame holds less than the best seen, a fine scan back along the
-    /// path between them. Then step onto the disk as an automatic find would.
+    /// path between them.
     private func backtrack(
-        _ history: [SearchStop], stops: Int, _ converge: Converge?,
+        _ history: [SearchStop], stops: Int,
         _ cancelled: @escaping @Sendable () -> Bool
     ) async throws -> SearchOutcome {
         let recent = Array(history.suffix(4))
@@ -892,148 +842,16 @@ public final class MosaicSession: @unchecked Sendable {
         guard let blob = here.blob else {
             return SearchOutcome(found: false, atAzAltDeg: here.position, blob: nil, stops: stops)
         }
-        guard let converge else {
-            return SearchOutcome(found: true, atAzAltDeg: here.position, blob: blob, stops: stops)
-        }
-        let outcome = try await convergeOnDisk(from: blob, converge, cancelled)
-        return SearchOutcome(
-            found: true, atAzAltDeg: outcome.atAzAltDeg ?? here.position, blob: outcome.blob,
-            stops: stops, converged: outcome.converged, convergeSteps: outcome.convergeSteps)
+        return SearchOutcome(found: true, atAzAltDeg: here.position, blob: blob, stops: stops)
     }
 
-    /// Steps from a sighting onto the lit disk (`Converge`). Each step is one
-    /// bounded, self-terminating search goto that moves the lit region's
-    /// centroid to the frame's centre. Before a calibration the image's
-    /// orientation is a guess that a star diagonal mirrors, so a step that
-    /// loses ground (less of the frame lit, the centroid no nearer the
-    /// centre) is undone and the next orientation tried: as guessed, mirrored
-    /// left-right, mirrored top-bottom, turned 180°. The one that works is
-    /// kept for later steps and for recentre. Runs inside `walk`'s armed step.
-    func convergeOnDisk(
-        from sighting: Blob.Found, _ c: Converge,
-        _ cancelled: @escaping @Sendable () -> Bool
-    ) async throws -> SearchOutcome {
-        let (w, h) = (Double(camera.info.width), Double(camera.info.height))
-        let short = min(w, h)
-        let maxStepPx = c.maxStepFrames * short
-        let minStepPx = c.minStepFrames * short
-        func distance(_ b: Blob.Found) -> Double { hypot(b.offsetFromCentre.x, b.offsetFromCentre.y) }
-        func onDisk(_ b: Blob.Found) -> Bool {
-            b.brightFraction >= c.onDiskFraction
-                || b.brightFraction >= c.litPartFraction
-                || (b.brightFraction >= c.centredOnDiskFraction && distance(b) <= c.centredFraction * short)
-        }
-        let origin = try await freshPosition()
-        let alt = { [mount] (p: [Double]) in (try? mount.status())?.altitudeDeg ?? p[1] }
-        let lit = { (f: Frame) in Blob.find(f, thresholdFraction: c.litThresholdFraction) }
-        var blob = lit(try await grabFrame()) ?? sighting
-        // When `blob` was seen. The Moon moves ~15″/s across the sky; each
-        // step (and each step back) aims where it has gone since then
-        // (2026-12-15: steps of a few seconds each, aimed at fixed axis
-        // angles, left the Moon creeping 100–150 px a step across the frame,
-        // so every step "lost ground").
-        var seenAt = clock()
-        func moonMoved(since t: Date) -> (az: Double, alt: Double) {
-            guard searchFollowsMoon else { return (0, 0) }
-            let (a, b) = (modelMoon(at: t), modelMoon(at: clock()))
-            return (wrap180(b.az - a.az), b.alt - a.alt)
-        }
-        /// A goto to `aim` (axis degrees at `seenAt`), then a short second
-        /// one for the Moon's motion during the first.
-        func gotoOnMoon(_ aim: (az: Double, alt: Double)) async throws {
-            var d = moonMoved(since: seenAt)
-            try await searchGoTo(az: aim.az + d.az, alt: aim.alt + d.alt)
-            d = moonMoved(since: seenAt)
-            try await searchGoTo(az: aim.az + d.az, alt: aim.alt + d.alt)
-        }
-        var steps = 0
-        var orientation = calibration == nil ? searchOrientation : .asGuessed
-        var failures = 0
-        // A calibration fixes the orientation, so trying the flips is
-        // pointless: give up after two steps that lose ground.
-        let maxFailures = calibration == nil ? SearchOrientation.allCases.count : 2
-        while !onDisk(blob) {
-            if cancelled() || steps >= c.maxSteps || failures >= maxFailures {
-                break
-            }
-            // Move the centroid to the centre, at most one step's worth.
-            var px = blob.offsetFromCentre
-            let len = hypot(px.x, px.y)
-            if len > maxStepPx { px = PixelOffset(x: px.x * maxStepPx / len, y: px.y * maxStepPx / len) }
-            if len > 0, len < minStepPx { px = PixelOffset(x: px.x * minStepPx / len, y: px.y * minStepPx / len) }
-            let before = try await freshPosition()
-            let m = MosaicPlanner.axes(for: sky(for: px, orientation), altitudeDeg: alt(before))
-            let target = (az: before[0] + m.azDeg, alt: before[1] + m.altDeg)
-            let travel = hypot(
-                wrap180(target.az - origin[0]) * cos(alt(before) * .pi / 180), target.alt - origin[1])
-            if travel > c.maxTravelDeg {
-                onEvent(.message(String(format: "Converge: stopped at the %.1f° travel limit.", c.maxTravelDeg)))
-                break
-            }
-            try await gotoOnMoon(target)
-            steps += 1
-            let stepFrame = try await grabFrame()
-            let stepSeen = clock()
-            let next = lit(stepFrame)
-            keep([("\(Self.fileStamp(clock()))-converge\(String(format: "%02d", steps))", stepFrame)], in: "search")
-            note(
-                "search",
-                [
-                    "kind": "converge", "step": steps, "target": [target.az, target.alt],
-                    "brightFraction": next?.brightFraction ?? 0,
-                    "centroidOffset": next.map { [$0.offsetFromCentre.x, $0.offsetFromCentre.y] } ?? [],
-                ])
-            let gained =
-                next.map {
-                    $0.brightFraction > blob.brightFraction + 0.02
-                        || ($0.brightFraction >= blob.brightFraction - c.gainTolerance
-                            && distance($0) < distance(blob) - 0.05 * short)
-                } ?? false
-            if gained, let next {
-                blob = next
-                seenAt = stepSeen
-                failures = 0
-                continue
-            }
-            // Lost ground: back to where this step began, next orientation.
-            failures += 1
-            try await gotoOnMoon((before[0], before[1]))
-            steps += 1
-            if let again = lit(try await grabFrame()) {
-                blob = again
-                seenAt = clock()
-            }
-            if calibration == nil {
-                orientation = orientation.next
-                onEvent(.message("Converge: that step lost ground; trying the image \(orientation.label)."))
-            } else {
-                onEvent(.message("Converge: that step lost ground."))
-            }
-        }
-        let converged = onDisk(blob)
-        if converged, calibration == nil { searchOrientation = orientation }
-        onEvent(
-            .message(
-                converged
-                    ? String(
-                        format: "Converge: on the disk after %d steps (%.0f%% of the frame lit)%@.",
-                        steps, blob.brightFraction * 100,
-                        orientation == .asGuessed || calibration != nil ? "" : "; image \(orientation.label)")
-                    : String(
-                        format: "Converge: not on the disk after %d steps (%.0f%% lit). Centre it by hand.",
-                        steps, blob.brightFraction * 100)))
-        return SearchOutcome(
-            found: true, atAzAltDeg: try? await freshPosition(), blob: blob, stops: 0,
-            converged: converged, convergeSteps: steps)
-    }
-
-    /// Sky offset for an image offset: calibrated, or the guess (camera
-    /// square to the sky, x right → azimuth, y down → lower altitude) with
-    /// `orientation`'s flips applied first.
-    private func sky(for px: PixelOffset, _ orientation: SearchOrientation) -> SkyOffset {
+    /// Sky offset for an image offset: calibrated, remembered from an
+    /// earlier night, or the guess (camera square to the sky, x right →
+    /// azimuth, y down → lower altitude).
+    private func sky(for px: PixelOffset) -> SkyOffset {
         if let calibration { return calibration.sky(for: px) }
-        let p = orientation.apply(px)
-        return SkyOffset(x: p.x * scaleGuess, y: -p.y * scaleGuess)
+        if let priorCalibration { return priorCalibration.sky(for: px) }
+        return SkyOffset(x: px.x * scaleGuess, y: -px.y * scaleGuess)
     }
 
     /// Slews so the point at `pixelOffset` from the frame's centre comes to
@@ -1044,7 +862,7 @@ public final class MosaicSession: @unchecked Sendable {
     /// clicking again. One self-terminating goto per axis; the altitude
     /// reference must already be set (a search sets it).
     public func recentre(pixelOffset: PixelOffset) async throws {
-        let sky = sky(for: pixelOffset, searchOrientation)
+        let sky = sky(for: pixelOffset)
         let pos = try await freshPosition()
         let alt = (try? mount.status())?.altitudeDeg ?? pos[1]
         let m = MosaicPlanner.axes(for: sky, altitudeDeg: alt)
@@ -1878,7 +1696,7 @@ public final class MosaicSession: @unchecked Sendable {
     /// A search move: straight gotos (no anti-backlash approach overshoot) and
     /// no settle wait. For acquisition only, where the target is a bright blob
     /// and a few-ms exposure freezes the image — not for mosaic capture.
-    private func searchGoTo(az: Double, alt: Double) async throws {
+    func searchGoTo(az: Double, alt: Double) async throws {
         for (axis, target) in [(MountSession.Axis.azimuth, az), (.altitude, alt)] {
             try await moveAxis(axis, to: target, approach: nil)
         }
@@ -2072,61 +1890,6 @@ public final class MosaicSession: @unchecked Sendable {
 func wrap180(_ d: Double) -> Double {
     let x = Ephemeris.normalize(d + 180) - 180
     return x
-}
-
-/// The image orientation a converging search tries before a calibration
-/// (track 2, 2c): the guess, mirrored either way (a star diagonal), or
-/// turned 180°.
-public enum SearchOrientation: Sendable, CaseIterable, Equatable {
-    case asGuessed, mirroredLeftRight, mirroredTopBottom, turned180
-    /// A quarter turn, with or without a mirror (2026-12-15: the camera sat
-    /// about 90° round in the diagonal; no flip fitted, and every converge
-    /// step lost ground).
-    case turned90, turned270, transposed, antiTransposed
-
-    /// Whether the image's x and y swap before the flips.
-    var swapsAxes: Bool {
-        switch self {
-        case .turned90, .turned270, .transposed, .antiTransposed: true
-        default: false
-        }
-    }
-
-    /// Signs applied to the image offset's x and y (after any swap) before
-    /// the guess.
-    var flips: (x: Double, y: Double) {
-        switch self {
-        case .asGuessed, .transposed: (1, 1)
-        case .mirroredLeftRight, .turned90: (-1, 1)
-        case .mirroredTopBottom, .turned270: (1, -1)
-        case .turned180, .antiTransposed: (-1, -1)
-        }
-    }
-
-    /// The image offset as the guess reads it: swapped, then flipped.
-    func apply(_ px: PixelOffset) -> PixelOffset {
-        let f = flips
-        let (x, y) = swapsAxes ? (px.y, px.x) : (px.x, px.y)
-        return PixelOffset(x: f.x * x, y: f.y * y)
-    }
-
-    var next: SearchOrientation {
-        let all = Self.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
-    }
-
-    public var label: String {
-        switch self {
-        case .asGuessed: "as guessed"
-        case .mirroredLeftRight: "mirrored left-right"
-        case .mirroredTopBottom: "mirrored top-bottom"
-        case .turned180: "turned 180°"
-        case .turned90: "turned 90°"
-        case .turned270: "turned 270°"
-        case .transposed: "turned 90° and mirrored"
-        case .antiTransposed: "turned 270° and mirrored"
-        }
-    }
 }
 
 /// The goto in progress (which axis, from and to, since when), shared with

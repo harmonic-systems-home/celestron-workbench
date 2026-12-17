@@ -153,16 +153,21 @@ func theSimulateDryRunFindsTheOffCentreTarget() async throws {
     let start = try #require(try mount.status().positionsDeg)
     camera.provider = aimAt(mount, targetAz: start[0] + 0.4, targetAlt: start[1] + 0.25)
 
-    // As the app runs it: converging onto the disk after the sighting.
     let outcome = try await session.searchSpiral(
-        stepDeg: 0.3, reachDeg: 2.0, converge: MosaicSession.Converge(),
+        stepDeg: 0.3, reachDeg: 2.0,
         found: { ($0?.peak ?? 0) >= 120 && ($0?.brightFraction ?? 0) >= 0.1 })
 
     #expect(outcome.found)
     #expect(outcome.stops > 1, "must hunt for it, not find it at the start")
-    #expect(outcome.converged)
+    // As the app's Find: then the brightest of nine.
+    let gathered = try await session.gatherOnBrightest()
+    defer { try? mount.stopTracking() }
+    #expect(gathered.inView)
+    // Enough Moon for Orient Camera: the frame's middle can be just off the
+    // limb with a third of the frame lit (Orient Moon finds the centre).
+    #expect(gathered.view.lit >= 0.3, "\(gathered.view.description)")
     let p = camera.pointing
-    #expect(hypot(p.x, p.y) < 930, "ends on the disk: \(p)")
+    #expect(hypot(p.x, p.y) < 930 + 300, "ends at the disk: \(p)")
 }
 
 /// A search with no altitude reference set yet ties the encoder to the sky
@@ -243,64 +248,58 @@ private func sliverSetup(mirrored: Bool, rotationDeg: Double = 0) async throws -
     return (camera, mount, session)
 }
 
-private let appFound: @Sendable (Blob.Found?) -> Bool = {
-    ($0?.peak ?? 0) >= 120 && ($0?.brightFraction ?? 0) >= 0.1
+
+/// Find's brightest of nine (2026-12-16): from a sliver of limb, it moves
+/// onto the disk whichever way the camera is turned or mirrored, since it
+/// steps by the mount's own places and reads only how bright each frame is.
+@Test(.timeLimit(.minutes(4)), arguments: [(false, 0.0), (true, 0.0), (false, 90.0), (true, 88.7)])
+func theBrightestOfNineGathersASliverIntoTheFrame(mirrored: Bool, rotationDeg: Double) async throws {
+    let (camera, mount, session) = try await sliverSetup(mirrored: mirrored, rotationDeg: rotationDeg)
+    var g = MosaicSession.Gather()
+    g.stepArcsec = 150  // half this small Moon's width
+    g.minStepArcsec = 75
+    let outcome = try await session.gatherOnBrightest(g)
+    defer { try? mount.stopTracking() }
+    #expect(outcome.inView)
+    #expect(outcome.flux > 2 * outcome.startFlux, "light \(outcome.startFlux) → \(outcome.flux)")
+    let p = camera.pointing
+    #expect(hypot(p.x, p.y) < 300 - 60, "ends at \(p), \(hypot(p.x, p.y))″ from the centre")
 }
 
-/// Without converging, a sliver passes `found` and the search stops off the
-/// disk — the 2026-11-17 failure; with it, the search ends on the disk.
+/// No Moon anywhere near: not in view, and back where it started.
 @Test(.timeLimit(.minutes(3)))
-func aSearchConvergesFromALimbSliverOntoTheDisk() async throws {
-    let (camera, mount, session) = try await sliverSetup(mirrored: false)
-
-    let plain = try await session.searchSpiral(stepDeg: 0.05, reachDeg: 0.1, found: appFound)
-    #expect(plain.found)
-    let sliver = try #require(plain.blob)
-    #expect(sliver.brightFraction < 0.5, "starts on a sliver: \(sliver.brightFraction)")
-    #expect(hypot(camera.pointing.x, camera.pointing.y) > 300, "a plain search stops off the disk")
-
-    let outcome = try await session.searchSpiral(
-        stepDeg: 0.05, reachDeg: 0.1, converge: MosaicSession.Converge(), found: appFound)
-    #expect(outcome.found)
-    #expect(outcome.converged)
-    #expect(outcome.convergeSteps > 0)
-    // The fake Moon's craters are denser and darker than the real Moon's: a
-    // frame dead centre on it reads ~72% lit (2026-11-17 frames on the disk
-    // read 95–100%), so here it ends on the "centred and over half lit" rule.
-    #expect((outcome.blob?.brightFraction ?? 0) >= 0.5, "lit \(outcome.blob?.brightFraction ?? 0)")
-    // The frame's centre is well inside the disk (radius 300″).
-    let p = camera.pointing
-    #expect(hypot(p.x, p.y) < 300 - 50, "ends at \(p), \(hypot(p.x, p.y))″ from the centre")
-    #expect(session.searchOrientation == .asGuessed)
-    #expect(try mount.status().state == "ConnectedReadOnly")
+func theBrightestOfNineReportsNoMoon() async throws {
+    let camera = FakeCamera(width: 320, height: 240, scale: 1.0, moonRadiusArcsec: 200)
+    let (mount, session) = try await simulatedSession(camera)
+    camera.provider = { (1e6, 1e6) }
+    let start = try #require(try mount.status().positionsDeg)
+    var g = MosaicSession.Gather()
+    g.stepArcsec = 150
+    let outcome = try await session.gatherOnBrightest(g)
+    defer { try? mount.stopTracking() }
+    #expect(!outcome.inView)
+    #expect(outcome.offsetArcsec == [0, 0])
+    let end = try #require(try mount.status().positionsDeg)
+    #expect(abs(wrap180(end[0] - start[0])) < 0.02 && abs(end[1] - start[1]) < 0.02)
 }
 
-/// Through a star diagonal the image is mirrored, so the guessed direction
-/// walks away from the Moon; converging notices, undoes the step, tries the
-/// mirrored orientation, and keeps it.
-@Test(.timeLimit(.minutes(3)))
-func convergingLearnsAMirroredImage() async throws {
-    let (camera, _, session) = try await sliverSetup(mirrored: true)
-
-    let outcome = try await session.searchSpiral(
-        stepDeg: 0.05, reachDeg: 0.1, converge: MosaicSession.Converge(), found: appFound)
-    #expect(outcome.converged)
-    let p = camera.pointing
-    #expect(hypot(p.x, p.y) < 300 - 50, "ends at \(p)")
-    #expect(session.searchOrientation == .mirroredLeftRight)
-}
-
-
-/// 2026-12-15: the camera sat about a quarter turn round in the diagonal, so
-/// no flip of the guess fitted and every converge step lost ground. The
-/// quarter turns are tried too, and the search still ends on the disk.
-@Test(.timeLimit(.minutes(4)))
-func convergingLearnsAQuarterTurnedImage() async throws {
-    let (camera, _, session) = try await sliverSetup(mirrored: false, rotationDeg: 90)
-
-    let outcome = try await session.searchSpiral(
-        stepDeg: 0.05, reachDeg: 0.1, converge: MosaicSession.Converge(), found: appFound)
-    #expect(outcome.converged)
-    let p = camera.pointing
-    #expect(hypot(p.x, p.y) < 300 - 50, "ends at \(p)")
+/// The spotting scope's offset: the tube's move between Track and the centre
+/// found, less the Moon's own motion meanwhile, in arcminutes on the sky.
+@Test func theSpottingOffsetTakesOutTheMoonsMotion() async throws {
+    let camera = FakeCamera(width: 320, height: 240, scale: 1.0, moonRadiusArcsec: 200)
+    let (_, session) = try await simulatedSession(camera)
+    let t0 = Date(timeIntervalSince1970: 1_793_491_200)
+    let t1 = t0.addingTimeInterval(600)
+    let (m0, m1) = (session.modelMoon(at: t0), session.modelMoon(at: t1))
+    let alt = MosaicSession.moonAxes(at: t1, session.settings.site).alt
+    // The tube followed the Moon, plus 20′ across and −6′ up.
+    let a = MosaicSession.Pointing(time: t0, axesDeg: [100, 30])
+    let b = MosaicSession.Pointing(
+        time: t1,
+        axesDeg: [100 + wrap180(m1.az - m0.az) + 20.0 / 60 / cos(alt * .pi / 180), 30 + (m1.alt - m0.alt) - 6.0 / 60])
+    let o = session.spottingOffset(from: a, to: b)
+    #expect(abs(o.acrossArcmin - 20) < 0.05, "\(o)")
+    #expect(abs(o.upArcmin + 6) < 0.05, "\(o)")
+    let m = try #require(SpottingOffset.median([o, SpottingOffset(acrossArcmin: 22, upArcmin: -5), SpottingOffset(acrossArcmin: 19, upArcmin: -7)]))
+    #expect(abs(m.offset.acrossArcmin - 20) < 0.1 && abs(m.offset.upArcmin + 6) < 0.1)
 }
