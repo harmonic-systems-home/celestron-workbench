@@ -269,36 +269,53 @@ def note_finish(folder: Path, **kw) -> None:
 
 
 def flatten_tiff(src: Path) -> None:
-    """The mosaic TIFF without its alpha: what no tile covered becomes the
-    sky's own level (the darkest tenth of the covered pixels, the band of
-    real sky the stitch keeps round the Moon). Apple Photos and Preview
-    showed the transparent area grey (2026-12-15). Still 16 bits and linear,
-    for editing by hand."""
+    """The mosaic TIFF without its alpha, on a black sky: the sky's level
+    (the darkest tenth of the covered pixels, the band of real sky the stitch
+    keeps round the Moon) is taken off every pixel, and what no tile covered
+    is 0. Apple Photos and Preview showed the transparent area grey
+    (2026-12-15); filled with the sky's level instead, the area showed grey
+    with a black ring round the Moon (2026-12-16: the stitch's edge feather
+    and sharpening dip below the sky's level there). Still 16 bits and
+    linear apart from that offset, for editing by hand. A TIFF flattened the
+    old way (onto the sky's level) has that level taken off now."""
     import numpy as np
     import tifffile
 
+    fin_path = src.parent / "processing" / "finish.json"
+    fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
     with tifffile.TiffFile(src) as t:
-        if t.pages[0].extrasamples is None or len(t.pages[0].extrasamples) == 0:
-            return
+        has_alpha = bool(t.pages[0].extrasamples)
     a = tifffile.imread(src)
-    if a.ndim != 3 or a.shape[-1] not in (2, 4):
-        return
     top = 65535.0 if a.dtype == np.uint16 else 255.0
-    a = a.astype(np.float32)
-    rgb, alpha = a[..., :-1], a[..., -1:] / top
-    covered = alpha[..., 0] > 0.99
-    lum = rgb.mean(axis=-1)
-    if covered.any():
-        dark = covered & (lum <= np.percentile(lum[covered], 10))
-        sky = np.median(rgb[dark], axis=0)
+    kind = np.uint16 if top > 255 else np.uint8
+    if not has_alpha:
+        # Flattened before 2026-12-16: the uncovered area holds the sky's level.
+        old = fin.get("flattened_sky")
+        if not old or fin.get("sky_subtracted"):
+            return
+        sky = np.array(old, np.float32)
+        rgb = a.astype(np.float32)
+        out = (rgb - (sky if rgb.ndim == 3 else sky.mean())).clip(0, top).round().astype(kind)
     else:
-        sky = np.zeros(rgb.shape[-1])
-    out = (rgb * alpha + sky * (1 - alpha)).round().clip(0, top).astype(np.uint16 if top > 255 else np.uint8)
-    grey = out.shape[-1] == 1
-    tifffile.imwrite(src, out[..., 0] if grey else out,
-                     photometric="minisblack" if grey else "rgb", compression="lzw")
-    note_finish(src.parent, flattened_sky=[round(float(v)) for v in sky], bits=16 if top > 255 else 8)
-    print(f"{src.parent.name}: {src.name} flattened onto the sky's level.")
+        if a.ndim != 3 or a.shape[-1] not in (2, 4):
+            return
+        a = a.astype(np.float32)
+        rgb, alpha = a[..., :-1], a[..., -1:] / top
+        covered = alpha[..., 0] > 0.99
+        lum = rgb.mean(axis=-1)
+        if covered.any():
+            dark = covered & (lum <= np.percentile(lum[covered], 10))
+            sky = np.median(rgb[dark], axis=0)
+        else:
+            sky = np.zeros(rgb.shape[-1])
+        out = ((rgb - sky) * alpha).round().clip(0, top).astype(kind)
+        if out.shape[-1] == 1:
+            out = out[..., 0]
+    grey = out.ndim == 2
+    tifffile.imwrite(src, out, photometric="minisblack" if grey else "rgb", compression="lzw")
+    note_finish(src.parent, flattened_sky=[round(float(v)) for v in np.atleast_1d(sky)],
+                sky_subtracted=True, bits=16 if top > 255 else 8)
+    print(f"{src.parent.name}: {src.name} flattened onto a black sky (its level taken off).")
 
 
 def make_jpeg(folder: Path) -> Path | None:
@@ -587,8 +604,11 @@ def finishing_lines(fin: dict) -> list[tuple[str, str]]:
 
     lines = []
     if fin.get("flattened_sky"):
-        lines.append(("TIFF", f"{fin.get('bits', 16)} bits, linear (no tone change); what no tile covered filled "
-                      f"with the sky's own level ({' / '.join(map(str, fin['flattened_sky']))}), not transparent"))
+        level = ' / '.join(map(str, fin['flattened_sky']))
+        lines.append(("TIFF", f"{fin.get('bits', 16)} bits, linear (no tone change); "
+                      + (f"the sky's level ({level}) taken off, so the sky is black and what no tile covered is 0"
+                         if fin.get("sky_subtracted") else
+                         f"what no tile covered filled with the sky's own level ({level}), not transparent")))
     j = fin.get("jpeg")
     if j:
         top, k = j["full_scale"], j["tone_k"]
