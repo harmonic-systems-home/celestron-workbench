@@ -121,6 +121,7 @@ class Facing:
     lit_percent: float
     waxing: bool
     libration: tuple[float, float]  # longitude, latitude of the sub-Earth point
+    sub_solar: tuple[float, float]  # longitude (east positive), latitude of the sub-solar point
     colongitude: float  # the Sun's selenographic colongitude
 
 
@@ -157,6 +158,7 @@ def facing(t: dt.datetime) -> Facing | None:
         lit_percent=50 * (1 + math.cos(math.radians(bl["phase_angle"]))),
         waxing=bool(((m.ra.deg - sun.ra.deg) % 360) < 180),
         libration=(math.degrees(math.atan2(obs[1], obs[0])), math.degrees(math.asin(obs[2]))),
+        sub_solar=(lon_sun, math.degrees(math.asin(np.clip(sol[2], -1, 1)))),
         colongitude=(90 - lon_sun) % 360)
 
 
@@ -576,7 +578,8 @@ def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, ou
             "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "journal": p.journal, "run": p.run, "source": p.source.name,
             "lit_percent": round(p.face.lit_percent), "waxing": bool(p.face.waxing),
-            "colongitude_deg": round(p.face.colongitude, 1),
+            "colongitude_deg": round(p.face.colongitude, 2),
+            "sub_solar_lat": round(p.face.sub_solar[1], 3), "sub_solar_lon": round(p.face.sub_solar[0], 3),
             "libration_deg": {"longitude": round(p.face.libration[0], 2), "latitude": round(p.face.libration[1], 2)},
             "sun_altitude_deg": None if alt is None or not alt.size else
             {"min": round(float(alt.min()), 1), "median": round(float(np.median(alt)), 1), "max": round(float(alt.max()), 1)},
@@ -777,7 +780,9 @@ def selenographic(p: Piece) -> dict:
     lon, lat = p.face.libration
     d = {"cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
          "north_deg": round((-p.north + 180) % 360 - 180, 2),
-         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3), "mirrored": False,
+         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3),
+         "sub_solar_lat": round(p.face.sub_solar[1], 3), "sub_solar_lon": round(p.face.sub_solar[0], 3),
+         "mirrored": False,
          "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
          "source": ("the ephemeris (IAU 2009 rotation, seen from the site) and the limb's circle, then lined up "
                     "crater by crater with the other Moon images by moon_composite.py: " + p.north_how)}
