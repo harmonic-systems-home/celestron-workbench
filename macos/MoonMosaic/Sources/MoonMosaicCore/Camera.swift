@@ -181,6 +181,12 @@ public final class ZWOCamera: Camera, @unchecked Sendable {
     public func configure(exposureUs: Int, gain: Int) throws {
         try Self.check(library.setControl(id, 1, exposureUs, 0), "set the exposure")
         try Self.check(library.setControl(id, 0, gain, 0), "set the gain")
+        // Full speed (2026-12-16, ASI482MC at 1920×1080 RAW8, 1.5 ms): 46 fps at
+        // bandwidth 80, 57 at 100, 90 at 100 with high-speed mode. High-speed
+        // mode reads the sensor at 10 bits, more than the 8 we keep. A camera
+        // without these controls refuses them; it then runs at its default.
+        _ = library.setControl(id, 6, 100, 0)  // ASI_BANDWIDTHOVERLOAD
+        _ = library.setControl(id, 14, 1, 0)  // ASI_HIGH_SPEED_MODE
     }
 
     public func start() throws {

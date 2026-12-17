@@ -148,5 +148,44 @@ operator-present, under the minimal motion profile.
     in Python first, then in Swift inside the app. Score each against a scene
     image (a simulated run of a scene gives the truth to compare with).
 
+## P3 — capture quality (from the review of the 2026-12-15 mosaic, 2026-12-16)
+
+13. **Full camera frame rate.** The tile logs show capture at a fixed 76.7 fps
+    on the ASI662MC and 58.0 fps on the ASI482MC, night after night, against
+    ZWO's listed ~107 and ~70 fps at 1920×1080. Frames are held in memory
+    during a tile, so disk speed isn't the limit. The app never sets the ZWO
+    USB bandwidth control or high-speed mode, so the driver's defaults apply.
+    (The "23.3 fps" in the review was the frames *kept*, 70 of 175 in 3 s.)
+    - First: compare in ASICap at 1920×1080 RAW8, 1.5 ms, gain 195, with the
+      bandwidth at its default, at 100, and with high-speed mode on.
+    - Fix: set those controls in `ZWOCamera.configure`; record the measured
+      frame rate per tile in the session and the report.
+    - Done when: each camera captures within ~5% of its listed maximum.
+    - **Found 2026-12-16** (probe on the laptop, ASI482MC, 1920×1080 RAW8,
+      1.5 ms, gain 195): bandwidth 80 → 46 fps, 100 → 57 fps, 100 with
+      high-speed mode → **90 fps**. The USB link is SuperSpeed with or without
+      the extender. `ZWOCamera.configure` now sets bandwidth 100 and high-speed
+      mode. The app's per-frame work is 0.44 ms, so it keeps up. To do: the
+      662 at night, and the frame rate in the report.
+
+14. **Capture quality presets.** Seconds per tile as a choice: Quick (3 s, about
+    175 frames on the 482), Detailed (15 s), Maximum (60 s), with the estimated
+    capture time for the plan shown before Start. Next night: try 30 s tiles at
+    the same shutter and gain and compare the stacks with the 3 s ones.
+    - Adaptive (later): keep recording a tile until enough sharp frames have
+      arrived (by the per-frame sharpness already measured), with a time cap.
+    - Watch memory: frames are held in RAM for a tile (2 MB each); a 60 s tile
+      at 70 fps is about 8.4 GB, so long tiles must write as they go or keep
+      only a running best set.
+    - Done when: the preset is chosen in the app, saved in the session, and
+      shown in the report.
+
+15. **More in the report.** Per tile: frames captured, frames saved, frames
+    stacked, and the sharpness spread (best, median, worst kept); the
+    sharpening parameters used; an estimated seeing (from the stack's limb
+    profile or frame-to-frame jitter); and the time since the telescope was
+    brought outdoors (an operator entry at Connect, for cool-down).
+    - Done when: report.pdf and Run log.json carry these for a new run.
+
 See also: build spec `docs/plan.md`; recovery scripts archived in the session's
 `processing/scripts/`.
