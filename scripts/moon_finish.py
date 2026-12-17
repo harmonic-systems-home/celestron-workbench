@@ -340,6 +340,12 @@ def flatten_tiff(src: Path) -> None:
         else:
             sky = np.zeros(rgb.shape[-1])
         out = ((rgb - sky) * alpha).round().clip(0, top).astype(kind)
+        # What the tiles covered, kept beside it: on the black sky an
+        # uncovered area and the sky are both 0, and the composite needs to
+        # tell the limb from the edge of the coverage.
+        from PIL import Image
+
+        Image.fromarray(alpha[..., 0] > 0.5).save(src.parent / "processing" / "coverage.png", optimize=True)
         if out.shape[-1] == 1:
             out = out[..., 0]
     grey = out.ndim == 2
@@ -444,9 +450,11 @@ def turn_to_zenith(src: Path, run: dict) -> None:
     measured; that leaves the remainder (6° to 10° in December 2026), and
     Orient Camera measures against the mount's axes, which lean with the
     tripod. The Moon itself says which way is up: its bright limb points
-    where the ephemeris says at the middle of the capture. Once per stitch:
-    a TIFF fresh from the stitch still has its alpha; a flattened one is
-    turned only if it never was."""
+    where the ephemeris says at the middle of the capture. A Moon near full,
+    whose bright limb has no clear direction, is turned by its craters
+    instead, once moon_composite.py has matched them (the "selenographic"
+    block in finish.json). Once per stitch: a TIFF fresh from the stitch
+    still has its alpha; a flattened one is turned only if it never was."""
     import numpy as np
     import tifffile
     from scipy import ndimage as nd
@@ -455,7 +463,10 @@ def turn_to_zenith(src: Path, run: dict) -> None:
     fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
     with tifffile.TiffFile(src) as t:
         has_alpha = bool(t.pages[0].extrasamples)
-    if ("zenith_turn" in fin and not has_alpha) or not run.get("first_tile") or run.get("simulated"):
+    sel = fin.get("selenographic") or {}
+    by_craters = "zenith_up_north_deg" in sel and fin.get("zenith_turn", {}).get("why_not")
+    if ("zenith_turn" in fin and not has_alpha and not by_craters) or not run.get("first_tile") \
+            or run.get("simulated"):
         return
     mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
     sky = bright_limb(mid)
@@ -471,14 +482,23 @@ def turn_to_zenith(src: Path, run: dict) -> None:
     seen = lit_direction(lum, covered) if sky["phase_angle"] > 25 else None
     record = {"expected_deg": round(sky["clockwise_from_up"], 1), "phase_angle": round(sky["phase_angle"], 1),
               "at": local(mid, "%Y-%m-%d %H:%M:%S")}
-    if not seen:
+    if seen:
+        turn = (sky["clockwise_from_up"] - seen["clockwise_from_up"] + 180) % 360 - 180
+        record.update(measured_deg=round(seen["clockwise_from_up"], 1), lit_arc_deg=seen["lit_arc_deg"])
+        how = f"bright limb {seen['clockwise_from_up']:.1f}° → {sky['clockwise_from_up']:.1f}°"
+    elif "zenith_up_north_deg" in sel:
+        # Both counterclockwise from up: lunar north as the craters found it,
+        # and where the ephemeris puts it with the zenith up.
+        turn = (sel["north_deg"] - sel["zenith_up_north_deg"] + 180) % 360 - 180
+        record.update(by="craters (moon_composite.py)", lunar_north_deg=sel["north_deg"],
+                      zenith_up_north_deg=sel["zenith_up_north_deg"])
+        how = f"lunar north {sel['north_deg']:+.1f}° → {sel['zenith_up_north_deg']:+.1f}° by its craters"
+    else:
         note_finish(src.parent, zenith_turn={**record, "turned_deg": 0,
                                              "why_not": "no clear lit arc, cusp to cusp"})
         print(f"{src.parent.name}: left as stitched (couldn't find the bright limb's direction).")
         return
-    turn = (sky["clockwise_from_up"] - seen["clockwise_from_up"] + 180) % 360 - 180
-    record.update(measured_deg=round(seen["clockwise_from_up"], 1), lit_arc_deg=seen["lit_arc_deg"],
-                  turned_deg=round(turn, 1))
+    record.update(turned_deg=round(turn, 1))
     if abs(turn) >= 0.3:
         # scipy turns counterclockwise as displayed for a positive angle.
         planes = [nd.rotate(img[..., c].astype(np.float32), -turn, reshape=True,
@@ -497,7 +517,7 @@ def turn_to_zenith(src: Path, run: dict) -> None:
                          photometric="minisblack" if grey else "rgb", extrasamples=extras, compression="lzw")
     note_finish(src.parent, zenith_turn=record)
     print(f"{src.parent.name}: turned {abs(turn):.1f}° {'clockwise' if turn > 0 else 'counterclockwise'} "
-          f"to put the zenith up (bright limb {seen['clockwise_from_up']:.1f}° → {sky['clockwise_from_up']:.1f}°).")
+          f"to put the zenith up ({how}).")
 
 
 SHARPEN_SIGMA = 1.5
@@ -850,8 +870,14 @@ def finishing_lines(fin: dict) -> list[tuple[str, str]]:
     z = fin.get("zenith_turn")
     if z and z.get("turned_deg"):
         d = z["turned_deg"]
-        lines.append(("Zenith up", f"turned {abs(d):.1f}° {'clockwise' if d > 0 else 'counterclockwise'}: the bright limb "
-                      f"pointed {z['measured_deg']:.1f}° clockwise from up, the ephemeris says {z['expected_deg']:.1f}° at {z['at'][11:16]}"))
+        way = f"turned {abs(d):.1f}° {'clockwise' if d > 0 else 'counterclockwise'}"
+        if "measured_deg" in z:
+            lines.append(("Zenith up", f"{way}: the bright limb pointed {z['measured_deg']:.1f}° clockwise from up, "
+                          f"the ephemeris says {z['expected_deg']:.1f}° at {z['at'][11:16]}"))
+        else:
+            lines.append(("Zenith up", f"{way}: matched crater by crater to other Moon images, lunar north pointed "
+                          f"{z['lunar_north_deg']:+.1f}° from up, the ephemeris says {z['zenith_up_north_deg']:+.1f}° "
+                          f"at {z['at'][11:16]} (counterclockwise positive)"))
     elif z:
         lines.append(("Zenith up", f"left as stitched ({z.get('why_not', 'within 0.3°')})"))
     j = fin.get("jpeg")

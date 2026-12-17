@@ -290,6 +290,9 @@ def load(p: Piece) -> None:
         lum = (a ** 2.2).mean(axis=-1)  # 8-bit images are gamma-encoded; near enough linear
     if alpha is not None:
         covered = alpha > 0.5
+    elif s == ".tif" and (cov := p.source.parent / "processing" / "coverage.png").exists() \
+            and Image.open(cov).size == lum.shape[::-1]:
+        covered = np.asarray(Image.open(cov).convert("L")) > 0  # kept by moon_finish.py when it flattened
     elif s == ".tif":
         covered = uncovered_zeros(lum)
     else:
@@ -780,6 +783,9 @@ def selenographic(p: Piece) -> dict:
     lon, lat = p.face.libration
     d = {"cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
          "north_deg": round((-p.north + 180) % 360 - 180, 2),
+         # Where lunar north would point with the zenith up (the ephemeris):
+         # north_deg minus this is how far the image is turned from zenith up.
+         "zenith_up_north_deg": round((-p.face.north_from_zenith + 180) % 360 - 180, 2),
          "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3),
          "sub_solar_lat": round(p.face.sub_solar[1], 3), "sub_solar_lon": round(p.face.sub_solar[0], 3),
          "mirrored": False,
