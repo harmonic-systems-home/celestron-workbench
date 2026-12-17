@@ -535,7 +535,7 @@ def stitch(
             reset.append(tile["id"])
             sets = f"y{i}={cx * scale:.8f},p{i}={-cy * scale:.8f},r{i}=0"
             hugin(tools, "pto_var", "--set=" + sets, "-o", str(final), str(final))
-    for old in work.glob("remap*.tif"):
+    for old in [*work.glob("remap*.tif"), *work.glob("remap*.covered")]:
         old.unlink()
     hugin(tools, "nona", "-m", "TIFF_m", "-z", "LZW", "-o", str(work / "remap"), str(final))
     # Seams by the nearest-feature transform: enblend's default graph-cut
@@ -543,12 +543,61 @@ def stitch(
     # 2026-11-26 ASI482MC run: every remap was whole). Not optimised: the
     # optimiser still dropped stretches the remaps covered (2026-11-25_20-03:
     # 2% of the disk, a notch in the limb and patches by it).
-    hugin(
-        tools, "enblend", "--compression=LZW", "--primary-seam-generator=nearest-feature-transform",
-        "--no-optimize",
-        "-o", str(out), *sorted(str(p) for p in work.glob("remap*.tif")),
-    )
+    # enblend refuses a remap the others cover almost wholly ("excessive
+    # image overlap"; 2026-12-16_20-09: limb tiles masked to slivers 98.6–
+    # 99.9% inside their neighbours): then the most covered is left out and
+    # the blend tried again.
+    while True:
+        try:
+            hugin(
+                tools, "enblend", "--compression=LZW", "--primary-seam-generator=nearest-feature-transform",
+                "--no-optimize",
+                "-o", str(out), *sorted(str(p) for p in work.glob("remap*.tif")),
+            )
+            break
+        except subprocess.CalledProcessError as e:
+            if b"excessive image overlap" not in (e.stderr or b"") or not set_aside_most_covered(
+                sorted(work.glob("remap*.tif"))
+            ):
+                raise
     return kept, reset
+
+
+def set_aside_most_covered(remaps: list[Path], least: float = 0.95) -> Path | None:
+    """Renames to .covered the remap whose Moon the others cover most (at
+    least `least` of it), for a blend enblend refused. Returns it, or None."""
+    def placed(path: Path) -> tuple[int, int, np.ndarray]:
+        with tifffile.TiffFile(path) as t:
+            p = t.pages[0]
+            alpha = p.asarray()[..., -1] > 0
+
+            def at(tag: str, res: str) -> int:
+                if tag not in p.tags:
+                    return 0
+                n, d = p.tags[tag].value
+                rn, rd = p.tags[res].value
+                return int(round(n / d * rn / rd))
+
+            return at("XPosition", "XResolution"), at("YPosition", "YResolution"), alpha
+    if len(remaps) < 2:
+        return None
+    items = {r: placed(r) for r in remaps}
+    w = max(x + m.shape[1] for x, _, m in items.values())
+    h = max(y + m.shape[0] for _, y, m in items.values())
+    count = np.zeros((h, w), np.uint16)
+    for x, y, m in items.values():
+        count[y : y + m.shape[0], x : x + m.shape[1]] += m
+    def covered(r: Path) -> float:
+        x, y, m = items[r]
+        return float((count[y : y + m.shape[0], x : x + m.shape[1]][m] > 1).mean()) if m.any() else 1.0
+    worst = max(items, key=covered)
+    share = covered(worst)
+    if share < least:
+        return None
+    worst.rename(worst.with_suffix(".covered"))
+    print(f"  enblend refused an overlap: {worst.name} is {share:.1%} covered by the others; left out of the blend.")
+    REPORT.setdefault("left_out_of_blend", []).append(worst.name)
+    return worst
 
 
 def balance_colour(path: Path) -> tuple[float, float, float] | None:
