@@ -72,6 +72,22 @@ MIN_CRATERS = 30  # matched features for a piece to be placed
 MAX_TURN, MAX_SCALE = 8.0, 0.25  # degrees; fraction of the size (a partial mosaic's limb fits loosely: 2026-11-19 re-stitched, 24% large)
 ISLAND_MIN = 0.003  # of the disc: a mosaic's separate part checked on its own
 LEVEL_SCALE = 0.04  # of the radius: brightness matched to the base over this
+# Sharp-rimmed craters (IAU Gazetteer of Planetary Nomenclature: latitude,
+# east longitude, diameter in km) whose rims fix the anchor's turn and
+# centre absolutely. The bright limb alone left 2026-12-16_20-30 0.7° off.
+CRATERS = [
+    ("Cassini", 40.25, 4.64, 56.9), ("Theophilus", -11.45, 26.28, 98.6), ("Cyrillus", -13.2, 24.0, 97.8),
+    ("Catharina", -18.0, 23.6, 98.8), ("Archimedes", 29.72, -3.99, 81.0), ("Aristillus", 33.88, 1.21, 54.4),
+    ("Autolycus", 30.68, 1.49, 38.9), ("Aliacensis", -30.6, 5.2, 79.7), ("Manilius", 14.45, 9.06, 38.4),
+    ("Menelaus", 16.27, 15.97, 26.0), ("Plinius", 15.36, 23.61, 41.6), ("Posidonius", 31.88, 29.99, 95.6),
+    ("Ptolemaeus", -9.16, -1.85, 153.8), ("Maurolycus", -41.96, 13.98, 114.0), ("Aristoteles", 50.24, 17.32, 87.6),
+    ("Eudoxus", 44.27, 16.23, 67.2), ("Proclus", 16.06, 46.84, 26.9), ("Godin", 1.82, 10.16, 34.0),
+    ("Agrippa", 4.09, 10.46, 44.0), ("Dionysius", 2.77, 17.29, 17.3), ("Copernicus", 9.62, -20.08, 96.1),
+    ("Eratosthenes", 14.47, -11.32, 58.8), ("Reinhold", 3.28, -22.86, 42.0), ("Kepler", 8.12, -38.0, 29.5),
+    ("Aristarchus", 23.73, -47.49, 40.0), ("Bullialdus", -20.7, -22.2, 60.7), ("Tycho", -43.31, -11.36, 85.3),
+    ("Plato", 51.62, -9.38, 100.7), ("Timocharis", 26.7, -13.1, 33.0), ("Langrenus", -8.86, 61.04, 127.0),
+]
+MOON_KM = 1737.4
 
 
 # ---- the ephemeris: how the Moon faced us -----------------------------------
@@ -335,6 +351,98 @@ def orient(p: Piece) -> None:
             off = (seen["clockwise_from_up"] - p.face.bright_limb + 180) % 360 - 180
             p.north += off
             p.north_how = f"zenith up, corrected {off:+.1f}° by the bright limb"
+
+
+def crater_rims(p: Piece) -> dict | None:
+    """How far the piece's turn and centre are off, by the rims of known
+    craters: each rim, as the ephemeris and p.north/p.circle put it, is
+    turned about the disc's centre and moved until it lies on the image's
+    sharpest edges. Returns the turn (degrees clockwise, to add to p.north),
+    the shift (pixels, to add to the centre), the craters used and how far
+    their own best turns spread; None if too few craters are lit."""
+    from scipy import ndimage as nd
+
+    cx, cy, r = p.circle
+    k = max(1.0, r / 1600)  # work with the Moon about 1600 px in radius
+    img = np.sqrt(p.lum[:: round(k), :: round(k)]) if k >= 1.5 else np.sqrt(p.lum)
+    k = round(k) if k >= 1.5 else 1.0
+    cov = p.covered[:: int(k), :: int(k)]
+    g = nd.gaussian_filter(img, 1.5)
+    edge = np.hypot(nd.sobel(g, 0), nd.sobel(g, 1))
+    c = np.array([cx, cy]) / k
+    rk = r / k
+    obs, sun = p.face.observer, p.face.sun
+    right, up = screen_basis(obs)
+    phi = math.radians(p.north)
+
+    def sel(lat, lon):
+        la, lo = math.radians(lat), math.radians(lon)
+        return np.array([math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la)])
+
+    def to_image(v):  # rows of Moon-frame vectors -> image pixels, as project() maps them
+        sx, sy = v @ right, v @ up
+        return np.stack([c[0] + rk * (sx * math.cos(phi) + sy * math.sin(phi)),
+                         c[1] + rk * (sx * math.sin(phi) - sy * math.cos(phi))], axis=1)
+
+    rims = {}
+    for name, lat, lon, km in CRATERS:
+        v = sel(lat, lon)
+        if v @ obs < 0.35 or not 3 < math.degrees(math.asin(np.clip(v @ sun, -1, 1))) < 75:
+            continue  # near the limb, or unlit
+        a = km / 2 / MOON_KM
+        e1 = np.cross([0, 0, 1.0], v)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(v, e1)
+        t = np.linspace(0, 2 * math.pi, 72, endpoint=False)[:, None]
+        pts = to_image(math.cos(a) * v + math.sin(a) * (np.cos(t) * e1 + np.sin(t) * e2))
+        x, y = np.round(pts).astype(int).T
+        if not ((x >= 0) & (y >= 0) & (x < cov.shape[1]) & (y < cov.shape[0])).all() or not cov[y, x].all():
+            continue
+        if 2 * a * rk < 8:
+            continue  # too small to see here
+        rims[name] = pts
+    if len(rims) < 6:
+        return None
+
+    def score(turn, tx, ty, names):
+        th = math.radians(turn)
+        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        return np.array([nd.map_coordinates(edge, ((rims[n] - c) @ rot.T + c + (tx, ty))[:, ::-1].T, order=1).mean()
+                         for n in names])
+
+    names = list(rims)
+    best = (-1.0, 0.0, 0.0, 0.0)
+    for turn in np.arange(-2.0, 2.01, 0.1):
+        for tx in range(-6, 7, 2):
+            for ty in range(-6, 7, 2):
+                s = score(turn, tx, ty, names).sum()
+                best = max(best, (s, turn, tx, ty))
+    _, t0, x0, y0 = best
+    for turn in np.arange(t0 - 0.1, t0 + 0.101, 0.025):
+        for tx in np.arange(x0 - 2, x0 + 2.01, 0.5):
+            for ty in np.arange(y0 - 2, y0 + 2.01, 0.5):
+                s = score(turn, tx, ty, names).sum()
+                best = max(best, (s, turn, tx, ty))
+    _, turn, tx, ty = best
+    own = [max(np.arange(-2.0, 2.01, 0.1), key=lambda t, n=n: score(t, tx, ty, [n])[0]) for n in names]
+    spread = float(np.median(np.abs(np.array(own) - turn)))
+    return {"turn": float(turn), "shift": (float(tx * k), float(ty * k)), "craters": len(names), "spread": spread}
+
+
+def by_crater_rims(p: Piece) -> None:
+    """Turns and moves the piece to where the known craters' rims say."""
+    f = crater_rims(p)
+    if not f:
+        print(f"{p.id}: too few known craters lit to check its turn")
+        return
+    if f["spread"] > 0.4 or abs(f["turn"]) > 1.9:
+        print(f"{p.id}: crater rims disagree (turn {f['turn']:+.2f}°, spread {f['spread']:.2f}°); left as it was")
+        return
+    cx, cy, r = p.circle
+    p.circle = (cx + f["shift"][0], cy + f["shift"][1], r)
+    p.north += f["turn"]
+    p.north_how += (f", then {f['turn']:+.2f}° and {math.hypot(*f['shift']):.0f} px by {f['craters']} known "
+                    f"craters' rims (spread {f['spread']:.2f}°)")
 
 
 def project(p: Piece, R: int, size: int, need_sun: bool = True) -> None:
@@ -744,7 +852,10 @@ def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
     if not measured:
         sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
     anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.blend, p.face.lit_percent))
+    by_crater_rims(anchor)
+    project(anchor, R, size)
     anchor.north_how += "; the anchor"
+    print(f"{anchor.id}: {anchor.north_how}")
     placed, waiting = [anchor], [p for p in ok if p is not anchor]
     implausible = {}
 
@@ -858,6 +969,9 @@ def main() -> None:
     for p in placed:
         for n in p.notes:
             print(f"{p.id}: {n}")
+        if (f := crater_rims(p)):  # a check, after the matching: each should now sit on the known craters
+            print(f"{p.id}: known craters' rims say {f['turn']:+.2f}°, {math.hypot(*f['shift']):.1f} px "
+                  f"({f['craters']} craters, spread {f['spread']:.2f}°)")
     ok = placed
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"
