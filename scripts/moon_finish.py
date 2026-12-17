@@ -357,41 +357,18 @@ def lit_direction(lum, covered) -> dict | None:
     the brightness just inside it all the way round, and the middle of the
     lit arc. The cusps are faint but the same on both sides; the maria's
     darkness, which pulls a fit of the whole lit shape, doesn't reach the
-    limb's brightness much. None when the lit arc isn't about 180° (near
-    full or new, or the cusps not covered)."""
+    limb's brightness much. None when the lit arc measures under 100° or
+    over 200° (near full or new), or the cusps aren't covered."""
     import numpy as np
     from scipy import ndimage as nd
 
+    circle = limb_circle(lum, covered)
+    if not circle:
+        return None
     k = max(1, round(max(lum.shape) / 1500))
     a = nd.gaussian_filter(lum[::k, ::k].astype(np.float32), 1.0)
     cov = nd.binary_erosion(covered[::k, ::k], iterations=4)
-    lit = cov & (a > 0.25 * np.percentile(a[cov], 99.5))
-    lit = nd.binary_opening(lit, iterations=2)
-    lab, n = nd.label(lit)
-    if not n:
-        return None
-    lit = nd.binary_fill_holes(lab == np.bincount(lab.ravel())[1:].argmax() + 1)
-    edge = lit & ~nd.binary_erosion(lit) & nd.binary_erosion(cov, iterations=3)
-    g = np.hypot(nd.sobel(a, 0), nd.sobel(a, 1))
-    ys, xs = np.nonzero(edge)
-    sharp = g[ys, xs] > np.percentile(g[ys, xs], 50)
-    xs, ys = xs[sharp].astype(float), ys[sharp].astype(float)
-    if len(xs) < 50:
-        return None
-    rng, best = np.random.default_rng(0), None
-    for _ in range(2000):
-        i = rng.choice(len(xs), 3, replace=False)
-        try:
-            cx, cy, c = np.linalg.solve(np.c_[2 * xs[i], 2 * ys[i], np.ones(3)], xs[i] ** 2 + ys[i] ** 2)
-        except np.linalg.LinAlgError:
-            continue
-        r = math.sqrt(max(c + cx * cx + cy * cy, 0))
-        inl = np.abs(np.hypot(xs - cx, ys - cy) - r) < 1.5
-        if best is None or inl.sum() > best.sum():
-            best = inl
-    cx, cy, c = np.linalg.lstsq(np.c_[2 * xs[best], 2 * ys[best], np.ones(best.sum())],
-                                xs[best] ** 2 + ys[best] ** 2, rcond=None)[0]
-    r = math.sqrt(c + cx * cx + cy * cy)
+    cx, cy, r = (v / k for v in circle)
     # The brightness just inside the limb, every 0.1°, clockwise from up.
     th = np.radians(np.arange(3600) / 10)
     ring = np.mean([nd.map_coordinates(a, [cy - f * r * np.cos(th), cx + f * r * np.sin(th)], order=1)
@@ -414,10 +391,51 @@ def lit_direction(lum, covered) -> dict | None:
     s0, s1 = max(runs, key=lambda q: q[1] - q[0])
     span = (s1 - s0) / 10
     ends = [(start + s0) % 3600, (start + s1 - 1) % 3600]
-    if not all(inside[e] for e in ends) or not 160 <= span <= 200:
+    # A crescent's cusps fade (a low Sun there), so its arc measures short;
+    # it is still symmetric about the bright limb.
+    if not all(inside[e] for e in ends) or not 100 <= span <= 200:
         return None
     mid = ((start + (s0 + s1 - 1) / 2) % 3600) / 10
     return {"clockwise_from_up": mid, "lit_arc_deg": round(span, 1), "radius_px": round(r * k)}
+
+
+def limb_circle(lum, covered) -> tuple[float, float, float] | None:
+    """The Moon's limb as a circle (centre x, y and radius, in pixels): a fit
+    to the lit area's sharpest edge, which is the limb (the terminator's
+    edge is soft), with outliers left out."""
+    import numpy as np
+    from scipy import ndimage as nd
+
+    k = max(1, round(max(lum.shape) / 1500))
+    a = nd.gaussian_filter(lum[::k, ::k].astype(np.float32), 1.0)
+    cov = nd.binary_erosion(covered[::k, ::k], iterations=4)
+    lit = cov & (a > 0.25 * np.percentile(a[cov], 99.5))
+    lit = nd.binary_opening(lit, iterations=2)
+    lab, n = nd.label(lit)
+    if not n:
+        return None
+    lit = nd.binary_fill_holes(lab == np.bincount(lab.ravel())[1:].argmax() + 1)
+    edge = lit & ~nd.binary_erosion(lit) & nd.binary_erosion(cov, iterations=3)
+    g = np.hypot(nd.sobel(a, 0), nd.sobel(a, 1))
+    ys, xs = np.nonzero(edge)
+    if len(xs) < 50:
+        return None
+    sharp = g[ys, xs] > np.percentile(g[ys, xs], 50)
+    xs, ys = xs[sharp].astype(float), ys[sharp].astype(float)
+    rng, best = np.random.default_rng(0), None
+    for _ in range(2000):
+        i = rng.choice(len(xs), 3, replace=False)
+        try:
+            cx, cy, c = np.linalg.solve(np.c_[2 * xs[i], 2 * ys[i], np.ones(3)], xs[i] ** 2 + ys[i] ** 2)
+        except np.linalg.LinAlgError:
+            continue
+        r = math.sqrt(max(c + cx * cx + cy * cy, 0))
+        inl = np.abs(np.hypot(xs - cx, ys - cy) - r) < 1.5
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    cx, cy, c = np.linalg.lstsq(np.c_[2 * xs[best], 2 * ys[best], np.ones(best.sum())],
+                                xs[best] ** 2 + ys[best] ** 2, rcond=None)[0]
+    return cx * k, cy * k, math.sqrt(c + cx * cx + cy * cy) * k
 
 
 def turn_to_zenith(src: Path, run: dict) -> None:

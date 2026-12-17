@@ -1,0 +1,694 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy>=1.26", "scipy>=1.11", "tifffile>=2024.1", "imagecodecs>=2024.1", "pillow>=10",
+#                 "astropy>=6.0", "opencv-python-headless>=4.9"]
+# ///
+"""Builds a terminator composite: a full Moon showing the relief that the
+low Sun near the terminator shows, gathered from many nights' images.
+
+    moon_composite.py <data folder> [--radius 1600]
+
+The pieces are the data folder's Moon Mosaic runs (Moon_<run>.tif, one per
+night: the run with the most tiles) and DWARF 3 shots, the DWARF_*.fits or
+.jpg in run folders plus any listed in Composite/pieces.json:
+
+    {"base": "2026-11-23_19-03",           # the full-Moon run under it all
+     "exclude": ["2026-11-25_20-37"],      # runs or files to leave out
+     "pieces": [{"source": "/path/to/stacked.png", "camera": "DWARF 3",
+                 "time": "2026-12-15 18:24", "journal": "dwarf:2026-12-16T02:44:34Z"}]}
+
+For each piece:
+
+1. Its time gives, from the ephemeris, how the Moon faced us then (the
+   libration, up to about 7° each way), the turn between its north and the
+   zenith, and where the Sun stood over every part of it.
+2. The limb's circle gives its centre and size. Images turned zenith up are
+   checked against the bright limb's direction (moon_finish.py); a near-full
+   Moon, whose bright limb has no direction, is turned to match the others'
+   craters.
+3. It is reprojected onto one standard face: the mean libration, lunar north
+   up, Mare Crisium to the right, the Moon's radius --radius pixels.
+4. Each place on the composite takes the piece whose Sun stood lowest
+   there, but not too low (about 8° above the ground, from 1.5° to 35°),
+   the sharper camera first; where no piece has a low Sun, the base shows.
+   Its brightness is brought to the base's on scales over about 4% of the
+   radius, so shadows and crater walls stay and the cameras' gains, the
+   exposures and the Sun's angle drop out.
+
+Waxing pieces (shadows toward the eastern limb, the lunar morning) and
+waning ones (the evening) make separate composites, each on the base.
+
+Writes, in <data folder>/Composite/, for each lighting:
+  Moon composite <lighting>.tif   16-bit linear, unsharpened
+  Moon composite <lighting>.jpg   toned and sharpened as moon_finish.py does
+  Moon composite <lighting>.json  the pieces: where each lies (outlines in
+                                  the JPEG's pixels), its night and camera
+  Moon composite <lighting> outlines.png   the outlines drawn, to look at
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import moon_finish as mf
+
+HOME_TZ = dt.timezone(dt.timedelta(hours=-8))  # the site's winter time, for names without a zone
+SUN_BEST, SUN_LOW, SUN_HIGH = 8.0, 1.5, 30.0  # degrees above the local horizon
+BASE_WEIGHT = 0.02
+MIN_CRATERS = 30  # matched features for a piece to be placed
+LEVEL_SCALE = 0.04  # of the radius: brightness matched to the base over this
+
+
+# ---- the ephemeris: how the Moon faced us -----------------------------------
+
+
+def moon_pole_and_meridian(tdb_jd: float):
+    """The Moon's north pole (right ascension, declination) and prime
+    meridian angle W, degrees: the IAU WGCCRE 2009 model (Archinal et al.
+    2011), which follows the mean-Earth frame lunar maps use to well under
+    a kilometre."""
+    d = tdb_jd - 2451545.0
+    t = d / 36525
+    e = {i: math.radians(v) for i, v in {
+        1: 125.045 - 0.0529921 * d, 2: 250.089 - 0.1059842 * d, 3: 260.008 + 13.0120009 * d,
+        4: 176.625 + 13.3407154 * d, 5: 357.529 + 0.9856003 * d, 6: 311.589 + 26.4057084 * d,
+        7: 134.963 + 13.0649930 * d, 8: 276.617 + 0.3287146 * d, 9: 34.226 + 1.7484877 * d,
+        10: 15.134 - 0.1589763 * d, 11: 119.743 + 0.0036096 * d, 12: 239.961 + 0.1643573 * d,
+        13: 25.053 + 12.9590088 * d}.items()}
+    s, c = (lambda i: math.sin(e[i])), (lambda i: math.cos(e[i]))
+    ra = (269.9949 + 0.0031 * t - 3.8787 * s(1) - 0.1204 * s(2) + 0.0700 * s(3) - 0.0172 * s(4)
+          + 0.0072 * s(6) - 0.0052 * s(10) + 0.0043 * s(13))
+    dec = (66.5392 + 0.0130 * t + 1.5419 * c(1) + 0.0239 * c(2) - 0.0278 * c(3) + 0.0068 * c(4)
+           - 0.0029 * c(6) + 0.0009 * c(7) + 0.0008 * c(10) - 0.0009 * c(13))
+    w = (38.3213 + 13.17635815 * d - 1.4e-12 * d * d + 3.5610 * s(1) + 0.1208 * s(2) - 0.0642 * s(3)
+         + 0.0158 * s(4) + 0.0252 * s(5) - 0.0066 * s(6) - 0.0047 * s(7) - 0.0046 * s(8) + 0.0028 * s(9)
+         + 0.0052 * s(10) + 0.0040 * s(11) + 0.0019 * s(12) - 0.0044 * s(13))
+    return ra, dec, w
+
+
+def unit(v):
+    v = np.asarray(v, float)
+    return v / np.linalg.norm(v)
+
+
+def radec(ra: float, dec: float):
+    return np.array([math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec)])
+
+
+@dataclass
+class Facing:
+    """How the Moon faced the site at a moment."""
+    observer: np.ndarray  # toward us, in the Moon's frame (x: mean sub-Earth point, z: north)
+    sun: np.ndarray  # toward the Sun, the same frame
+    north_from_zenith: float  # lunar north, degrees clockwise from up as seen
+    bright_limb: float  # degrees clockwise from up as seen
+    phase_angle: float
+    lit_percent: float
+    waxing: bool
+    libration: tuple[float, float]  # longitude, latitude of the sub-Earth point
+    colongitude: float  # the Sun's selenographic colongitude
+
+
+def facing(t: dt.datetime) -> Facing | None:
+    ms = mf._moon_sun(t)
+    if not ms:
+        return None
+    loc, tt, m, sun = ms
+    ra0, dec0, w = moon_pole_and_meridian(tt.tdb.jd)
+    pole = radec(math.radians(ra0), math.radians(dec0))
+    node = unit([-math.sin(math.radians(ra0)), math.cos(math.radians(ra0)), 0])
+    xb = node * math.cos(math.radians(w)) + np.cross(pole, node) * math.sin(math.radians(w))
+    yb = np.cross(pole, xb)
+
+    def body(v):
+        return np.array([v @ xb, v @ yb, v @ pole])
+
+    a, d = m.ra.rad, m.dec.rad
+    to_moon = radec(a, d)
+    moon_km = to_moon * m.distance.km
+    sun_km = radec(sun.ra.rad, sun.dec.rad) * sun.distance.km
+    obs, sol = body(-to_moon), body(unit(sun_km - moon_km))
+    north, east = np.array([-math.sin(d) * math.cos(a), -math.sin(d) * math.sin(a), math.cos(d)]), \
+        np.array([-math.sin(a), math.cos(a), 0])
+    pa_axis = math.atan2(pole @ east, pole @ north)
+    h = tt.sidereal_time("apparent", longitude=loc.lon).rad - a
+    lat = loc.lat.rad
+    q = math.atan2(math.sin(h), math.tan(lat) * math.cos(d) - math.sin(d) * math.cos(h))
+    bl = mf.bright_limb(t)
+    lon_sun = math.degrees(math.atan2(sol[1], sol[0]))
+    return Facing(
+        observer=obs, sun=sol, north_from_zenith=math.degrees(q - pa_axis) % 360,
+        bright_limb=bl["clockwise_from_up"], phase_angle=bl["phase_angle"],
+        lit_percent=50 * (1 + math.cos(math.radians(bl["phase_angle"]))),
+        waxing=bool(((m.ra.deg - sun.ra.deg) % 360) < 180),
+        libration=(math.degrees(math.atan2(obs[1], obs[0])), math.degrees(math.asin(obs[2]))),
+        colongitude=(90 - lon_sun) % 360)
+
+
+def screen_basis(obs: np.ndarray):
+    """The sky-plane directions, in the Moon's frame, of lunar north (up)
+    and lunar east (right) as seen from obs."""
+    up = unit(np.array([0, 0, 1.0]) - obs[2] * obs)
+    return np.cross(up, obs), up
+
+
+# ---- the pieces ---------------------------------------------------------------
+
+
+@dataclass
+class Piece:
+    id: str
+    kind: str  # mosaic or dwarf
+    source: Path
+    camera: str
+    time: dt.datetime
+    journal: str | None = None
+    run: str | None = None
+    lum: np.ndarray | None = None
+    covered: np.ndarray | None = None
+    face: Facing | None = None
+    circle: tuple[float, float, float] | None = None
+    north: float = 0.0  # lunar north in the image, degrees clockwise from up
+    north_how: str = ""
+    canvas: np.ndarray | None = None
+    valid: np.ndarray | None = None
+    sun_alt: np.ndarray | None = None
+    weight: np.ndarray | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def local_time(s: str) -> dt.datetime:
+    return dt.datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=HOME_TZ)
+
+
+def time_in_name(name: str) -> dt.datetime | None:
+    m = re.search(r"(20\d\d)-(\d\d)-(\d\d)[-_ ](\d\d)[-.:](\d\d)(?:[-.:](\d\d))?", name)
+    if not m:
+        return None
+    y, mo, d, h, mi, s = (int(g) if g else 0 for g in m.groups())
+    return dt.datetime(y, mo, d, h, mi, s, tzinfo=HOME_TZ)
+
+
+def discover(data: Path) -> tuple[list[Piece], str | None]:
+    manifest = data / "Composite" / "pieces.json"
+    man = json.loads(manifest.read_text()) if manifest.exists() else {}
+    exclude = set(man.get("exclude", []))
+    log = json.loads((data / "Run log.json").read_text())["runs"] if (data / "Run log.json").exists() else {}
+    runs = []
+    for name, e in log.items():
+        folder = data / e.get("folder", name)
+        if (e.get("kind") != "capture" or name in exclude or not folder.is_dir()
+                or "simulated" in (e.get("camera") or "").lower()):
+            continue
+        src = next((p for p in (folder / f"Moon_{name}.tif", folder / f"Moon_{name}.png") if p.exists()), None)
+        if src:
+            runs.append((name, folder, src, e))
+    # One per night (a night runs noon to noon): the most tiles, then the later.
+    nights: dict[str, tuple] = {}
+    for r in runs:
+        t = dt.datetime.strptime(r[0][:16], "%Y-%m-%d_%H-%M")
+        night = (t - dt.timedelta(hours=12)).date().isoformat()
+        key = (r[3].get("tiles_captured") or 0, r[0])
+        if night not in nights or key > (nights[night][3].get("tiles_captured") or 0, nights[night][0]):
+            nights[night] = r
+    base = man.get("base")
+    if base and base not in {r[0] for r in nights.values()}:
+        nights["base"] = next((r for r in runs if r[0] == base), None) or nights.get("base")
+    pieces = []
+    for name, folder, src, e in [r for r in nights.values() if r]:
+        run = mf.read_run(folder)
+        if not run.get("first_tile"):
+            continue
+        mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
+        cam = (e.get("camera") or "").split(" (")[0]
+        pieces.append(Piece(name, "mosaic", src, cam, mid, journal=f"moon-mosaic:{name}", run=name))
+    seen_dwarf = set()
+    for folder in sorted(p for p in data.iterdir() if p.is_dir() and mf.RUN.match(p.name)):
+        for d in sorted(folder.glob("DWARF_*.jpg")):
+            if d.stem in seen_dwarf or d.name in exclude:
+                continue
+            seen_dwarf.add(d.stem)
+            fits = d.with_suffix(".fits")
+            pieces.append(Piece(d.stem, "dwarf", fits if fits.exists() else d, "DWARF 3", time_in_name(d.stem)))
+    for p in man.get("pieces", []):
+        src = Path(p["source"]).expanduser()
+        if not src.exists() or src.name in exclude:
+            print(f"  skipped (missing or excluded): {src}")
+            continue
+        t = local_time(p["time"]) if p.get("time") else time_in_name(str(src))
+        pid = p.get("id") or f"{p.get('camera', 'image')} {t.strftime('%Y-%m-%d %H:%M')}"
+        pieces.append(Piece(pid, p.get("kind", "dwarf"), src, p.get("camera", "DWARF 3"), t, journal=p.get("journal")))
+    return pieces, base
+
+
+def load(p: Piece) -> None:
+    """Linear brightness (sky at 0) and what the image covers."""
+    import tifffile
+    from PIL import Image
+
+    s = p.source.suffix.lower()
+    alpha = None
+    if s == ".tif":
+        with tifffile.TiffFile(p.source) as t:
+            has_alpha = bool(t.pages[0].extrasamples)
+        a = tifffile.imread(p.source).astype(np.float32)
+        if a.ndim == 2:
+            a = a[..., None]
+        if has_alpha:
+            a, alpha = a[..., :-1], a[..., -1] / (65535.0 if a.max() > 255 else 255.0)
+        lum = a.mean(axis=-1)
+    elif s == ".fits":
+        from astropy.io import fits
+
+        a = fits.getdata(p.source).astype(np.float32)
+        if a.ndim == 3:
+            a = a.mean(axis=0)
+        lum = a  # DWARF writes the top row first (checked against its JPEG, 2026-12-17)
+    else:
+        a = np.asarray(Image.open(p.source).convert("RGB"), np.float32) / 255.0
+        lum = (a ** 2.2).mean(axis=-1)  # 8-bit images are gamma-encoded; near enough linear
+    if alpha is not None:
+        covered = alpha > 0.5
+    elif s == ".tif":
+        covered = uncovered_zeros(lum)
+    else:
+        covered = np.ones(lum.shape, bool)
+    sky = np.percentile(lum[covered], 5)
+    lum = np.clip(lum - sky, 0, None)
+    # Each on its own scale, the Moon's brightest at about 1: 8-bit and
+    # 16-bit images, gains and exposures alike.
+    p.lum = lum / max(float(np.percentile(lum[covered & (lum > 0)], 99.5)), 1e-9)
+    p.covered = covered
+
+
+def uncovered_zeros(lum):
+    """What a flattened mosaic covers: everything but its large areas of
+    exact zero, which no tile reached (moon_finish.py writes them as 0)."""
+    import cv2
+    from scipy import ndimage as nd
+
+    k = max(1, round(max(lum.shape) / 1500))
+    zero = (lum[::k, ::k] == 0).astype(np.uint8)
+    big = nd.binary_opening(zero, structure=np.ones((9, 9))).astype(np.uint8)
+    return cv2.resize(big, (lum.shape[1], lum.shape[0]), interpolation=cv2.INTER_NEAREST) == 0
+
+
+def orient(p: Piece) -> None:
+    """Centre, size and which way lunar north points in the image."""
+    p.circle = mf.limb_circle(p.lum, p.covered)
+    if not p.circle:
+        raise ValueError(f"{p.id}: no limb found")
+    p.north = p.face.north_from_zenith
+    p.north_how = "zenith up"
+    if p.face.phase_angle > 25:
+        seen = mf.lit_direction(p.lum, p.covered)
+        if seen:
+            off = (seen["clockwise_from_up"] - p.face.bright_limb + 180) % 360 - 180
+            p.north += off
+            p.north_how = f"zenith up, corrected {off:+.1f}° by the bright limb"
+
+
+def project(p: Piece, R: int, size: int, need_sun: bool = True) -> None:
+    """The piece on the standard face: lunar north up, east right, mean
+    libration. Also where it holds good data and the Sun's height there."""
+    import cv2
+
+    cx, cy, r = p.circle
+    img, cov = p.lum, p.covered.astype(np.uint8)
+    f = r / R
+    if f > 1.3:  # shrink first, so the resampling doesn't alias
+        img = cv2.resize(img, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_AREA)
+        cov = cv2.resize(cov, None, fx=1 / f, fy=1 / f, interpolation=cv2.INTER_NEAREST)
+        cx, cy, r = cx / f, cy / f, r / f
+    c = (size - 1) / 2
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    x, y = (xx - c) / R, -(yy - c) / R
+    rho2 = x * x + y * y
+    disc = rho2 < 1
+    z = np.sqrt(np.clip(1 - rho2, 0, None))
+    v = (z, x, y)  # the standard face: the mean sub-Earth point toward us
+    obs = p.face.observer
+    right, up = screen_basis(obs)
+    toward = v[0] * obs[0] + v[1] * obs[1] + v[2] * obs[2]
+    sx = v[0] * right[0] + v[1] * right[1] + v[2] * right[2]
+    sy = v[0] * up[0] + v[1] * up[1] + v[2] * up[2]
+    phi = math.radians(p.north)
+    mx = (cx + r * (sx * math.cos(phi) + sy * math.sin(phi))).astype(np.float32)
+    my = (cy + r * (sx * math.sin(phi) - sy * math.cos(phi))).astype(np.float32)
+    p.canvas = cv2.remap(img.astype(np.float32), mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    p.canvas = np.clip(p.canvas, 0, None)
+    inside = cv2.remap(cov, mx, my, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    p.valid = disc & (toward > 0.08) & inside
+    if need_sun:
+        s = p.face.sun
+        p.sun_alt = np.degrees(np.arcsin(np.clip(v[0] * s[0] + v[1] * s[1] + v[2] * s[2], -1, 1)))
+        p.foreshortening = np.sqrt(np.clip(toward, 0, 1))
+        p.toward = toward
+        p.res = min(1.0, r * f / R)
+        p.real = real_detail(p)
+
+
+def real_detail(p: Piece):
+    """Where the piece holds real detail: not the stitch's smooth fill
+    across a missing tile (enblend's, which the alpha calls covered) and
+    not black clipped away (the DWARF's stretched 8-bit stacks lose the
+    terminator's dim edge). The fine texture, measured at the source's own
+    scale, against the piece's typical texture under a higher Sun."""
+    import cv2
+    from scipy import ndimage as nd
+
+    k = 0.25  # at a quarter of the face's size: the masks needn't be finer
+    img = cv2.resize(p.canvas, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    alt = cv2.resize(p.sun_alt, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    ok = cv2.resize(p.valid.astype(np.uint8), None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST) > 0
+    fine = max(0.7, 0.4 / p.res)
+    hp = img - nd.gaussian_filter(img, fine)
+    tex = np.sqrt(nd.gaussian_filter(hp * hp, 3 * fine))
+    level = nd.gaussian_filter(img, 3 * fine)
+    ref = ok & (alt > SUN_BEST)
+    if ref.sum() < 100:
+        ref = ok
+    rel = tex / np.maximum(level, 1e-6 * float(img.max()))  # noise and texture grow with brightness
+    good = ok & (rel > 0.15 * np.median(rel[ref])) & (level > 0.01 * np.percentile(img[ref], 90))
+    good = nd.binary_opening(nd.binary_closing(good, iterations=2), iterations=3)
+    return cv2.resize(good.astype(np.uint8), (p.canvas.shape[1], p.canvas.shape[0]),
+                      interpolation=cv2.INTER_NEAREST) > 0
+
+
+def feature_view(img, valid, scale=0.5):
+    """A brightness-levelled 8-bit view for matching craters across lighting."""
+    import cv2
+    from scipy import ndimage as nd
+
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    v = cv2.resize(valid.astype(np.uint8), None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST) > 0
+    lvl = nd.gaussian_filter(small, 12) + 1e-3 * small.max()
+    x = np.where(v, small / lvl, 0)
+    x = np.clip(x / np.percentile(x[v], 99.5), 0, 1) if v.any() else x
+    return (x * 255).astype(np.uint8), v
+
+
+def match(a: Piece, b: Piece, size: int) -> dict | None:
+    """Piece a against piece b on the face, by matched craters: how far a
+    is turned (degrees clockwise), scaled and shifted (canvas pixels) from b
+    about the face's centre, and how many craters agree."""
+    import cv2
+
+    scale = 0.5
+    fa, va = feature_view(a.canvas, a.valid, scale)
+    fb, vb = feature_view(b.canvas, b.valid, scale)
+    sift = cv2.SIFT_create(8000)
+    ka, da = sift.detectAndCompute(fa, (va * 255).astype(np.uint8))
+    kb, db = sift.detectAndCompute(fb, (vb * 255).astype(np.uint8))
+    if da is None or db is None or len(ka) < 10 or len(kb) < 10:
+        return None
+    pairs = cv2.BFMatcher().knnMatch(da, db, k=2)
+    good = [x for x, y in (q for q in pairs if len(q) == 2) if x.distance < 0.75 * y.distance]
+    if len(good) < 12:
+        return None
+    src = np.float32([ka[g.queryIdx].pt for g in good]) / scale
+    dst = np.float32([kb[g.trainIdx].pt for g in good]) / scale
+    M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=4)
+    if M is None:
+        return None
+    c = (size - 1) / 2
+    moved = M @ np.array([c, c, 1.0]) - c
+    return {"turn": -math.degrees(math.atan2(M[1, 0], M[0, 0])), "scale": math.hypot(M[0, 0], M[1, 0]),
+            "shift": (float(moved[0]), float(moved[1])), "craters": int(inl.sum())}
+
+
+def correct(p: Piece, m: dict, R: int) -> None:
+    """Adjusts a piece's turn, size and centre in its own image so that its
+    projection lands where the match says. A feature a shows at canvas
+    point P belongs at M(P): about the centre, a turn, a scale and a shift."""
+    cx, cy, r = p.circle
+    # Lunar north set δ too far clockwise shows the face turned δ the other
+    # way, so the match's turn (clockwise) is added.
+    p.north += m["turn"]
+    r /= m["scale"]
+    # The shift, in the face's units (x right, y up), then in the image.
+    dx, dy = m["shift"][0] / R, -m["shift"][1] / R
+    phi = math.radians(p.north)
+    ex, ey = math.cos(phi), math.sin(phi)  # lunar east in the image
+    nx, ny = math.sin(phi), -math.cos(phi)  # lunar north in the image
+    p.circle = (cx - r * (dx * ex + dy * nx), cy - r * (dx * ey + dy * ny), r)
+
+
+# ---- weighting and blending ---------------------------------------------------
+
+
+def sun_weight(alt):
+    w = np.exp(-np.log(np.clip(alt, 1e-3, None) / SUN_BEST) ** 2 / (2 * 0.55 ** 2))
+    return np.where((alt > SUN_LOW) & (alt < SUN_HIGH), w, 0.0)
+
+
+def lommel_seeliger(p: Piece):
+    """How brightly the Sun lights each place for a piece, apart from the
+    ground's own albedo: μ0 / (μ0 + μ), μ0 and μ the cosines of the Sun's
+    and our angle from the vertical. The Sun's height is held to at least
+    the lowest used, so the ratio stays finite."""
+    mu0 = np.sin(np.radians(np.clip(p.sun_alt, SUN_LOW, 90)))
+    mu = np.clip(p.toward, 0.05, 1)
+    return (mu0 / (mu0 + mu)).astype(np.float32)
+
+
+def masked_blur(img, mask, sigma):
+    from scipy import ndimage as nd
+
+    m = mask.astype(np.float32)
+    return nd.gaussian_filter(img * m, sigma) / np.maximum(nd.gaussian_filter(m, sigma), 1e-6)
+
+
+def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, out: Path) -> dict:
+    import cv2
+    import tifffile
+    from PIL import Image
+    from scipy import ndimage as nd
+
+    allp = [base] + pieces
+    sigma = LEVEL_SCALE * R
+    base_level = masked_blur(base.canvas, base.valid, sigma)
+    scores = []
+    for i, p in enumerate(allp):
+        if i == 0:
+            w = np.where(base.valid, BASE_WEIGHT, 0.0)
+        else:
+            w = sun_weight(p.sun_alt) * p.foreshortening * p.res
+            good = nd.binary_erosion(p.valid & p.real, iterations=6)
+            usable = good & (p.sun_alt > SUN_LOW) & (p.sun_alt < SUN_HIGH)
+            w = nd.gaussian_filter(np.where(usable, w, 0), 10) * usable
+        scores.append(w.astype(np.float32))
+    scores = np.stack(scores)
+    assign = scores.argmax(axis=0)
+    disc = base.valid | scores[1:].max(axis=0).astype(bool) if len(allp) > 1 else base.valid
+    assign[~disc] = -1
+    acc = np.zeros((size, size), np.float32)
+    wsum = np.zeros((size, size), np.float32)
+    rsum = np.zeros((size, size), np.float32)
+    for i, p in enumerate(allp):
+        m = (assign == i).astype(np.float32)
+        if not m.any():
+            continue
+        m = nd.gaussian_filter(m, 5) * (scores[i] > 0)
+        if i == 0:
+            img = base.canvas
+        else:
+            # The low Sun's light first, as the base's Sun would light the
+            # same ground (Lommel-Seeliger), then what's left of the gain.
+            img = p.canvas * np.clip(lommel_seeliger(base) / lommel_seeliger(p), 0, 40)
+            gain = base_level / np.maximum(masked_blur(img, p.valid & p.real & (p.sun_alt > SUN_LOW), sigma),
+                                           1e-4 * float(base.canvas.max()))
+            img = img * np.clip(gain, 0, 20)
+        acc += m * img
+        wsum += m
+        rsum += m * (1.0 if i == 0 else p.res)
+    comp = np.where(wsum > 1e-3, acc / np.maximum(wsum, 1e-6), 0)
+    top = float(np.percentile(comp[disc], 99.95))
+    lin = np.clip(comp / max(top, 1e-6) * 0.92, 0, 1)
+    name = f"Moon composite {lighting}"
+    tifffile.imwrite(out / f"{name}.tif", (lin * 65535).round().astype(np.uint16), compression="lzw")
+    # Sharpened as moon_finish.py measures it, but only as much as each
+    # place's source was sharp: a DWARF piece, enlarged about 5×, would
+    # only ring.
+    _, sh = mf.sharpen(lin.astype(np.float32))
+    res = np.clip(rsum / np.maximum(wsum, 1e-6), 0, 1) ** 2
+    blur = nd.gaussian_filter(lin, mf.SHARPEN_SIGMA).astype(np.float32)
+    sharp = lin + sh["amount"] * res * (lin - blur)
+    sh["scaled_by"] = "each source's resolution, squared (none for the DWARF's)"
+    x = np.clip(sharp / 0.92, 0, None)
+    y = np.log1p(mf.TONE_K * x) / np.log1p(mf.TONE_K)
+    jpg = (y.clip(0, 1) * 255 + 0.5).astype(np.uint8)
+    Image.fromarray(jpg, "L").save(out / f"{name}.jpg", quality=mf.JPEG_QUALITY)
+
+    # The pieces' outlines, in the JPEG's pixels.
+    disc_area = float(disc.sum())
+    entries, colours = [], {}
+    over = cv2.cvtColor(jpg, cv2.COLOR_GRAY2BGR)
+    palette = [(66, 135, 245), (245, 179, 66), (85, 200, 120), (220, 90, 200), (90, 220, 230),
+               (240, 110, 90), (170, 140, 250), (200, 200, 80), (120, 180, 255), (255, 140, 180)]
+    for i, p in enumerate(allp):
+        m = (assign == i).astype(np.uint8)
+        share = m.sum() / disc_area
+        if share < 0.001:
+            continue
+        cs, _ = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        rings = []
+        for c in cs:
+            if cv2.contourArea(c) < 0.0005 * disc_area:
+                continue
+            c = cv2.approxPolyDP(c, 1.5, True)
+            rings.append([[int(pt[0][0]), int(pt[0][1])] for pt in c])
+        if not rings:
+            continue
+        col = palette[len(entries) % len(palette)]
+        colours[p.id] = col
+        for ring in rings:
+            cv2.polylines(over, [np.array(ring, np.int32)], True, col, max(2, size // 1200))
+        alt = p.sun_alt[assign == i] if p.sun_alt is not None else None
+        when = p.time.astimezone(HOME_TZ)
+        entries.append({
+            "id": p.id, "role": "base" if i == 0 else "terminator",
+            "kind": p.kind, "camera": p.camera,
+            "night": (when - dt.timedelta(hours=12)).date().isoformat(),
+            "local_time": when.strftime("%Y-%m-%d %H:%M"),
+            "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "journal": p.journal, "run": p.run, "source": p.source.name,
+            "lit_percent": round(p.face.lit_percent), "waxing": bool(p.face.waxing),
+            "colongitude_deg": round(p.face.colongitude, 1),
+            "libration_deg": {"longitude": round(p.face.libration[0], 2), "latitude": round(p.face.libration[1], 2)},
+            "sun_altitude_deg": None if alt is None or not alt.size else
+            {"min": round(float(alt.min()), 1), "median": round(float(np.median(alt)), 1), "max": round(float(alt.max()), 1)},
+            "moon_radius_px_in_source": round(p.circle[2]),
+            "share_of_disc": round(share, 4),
+            "orientation": p.north_how,
+            "outline": rings,
+        })
+        ys, xs = np.nonzero(m)
+        k = len(ys) // 2
+        order = np.argsort(ys * size + xs)
+        ly, lx = ys[order[k]], xs[order[k]]
+        cv2.putText(over, p.id, (int(lx) - 60, int(ly)), cv2.FONT_HERSHEY_SIMPLEX, size / 2400, col, max(1, size // 1600))
+    cv2.imwrite(str(out / f"{name} outlines.png"), cv2.resize(over, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+    doc = {
+        "lighting": lighting,
+        "made": dt.datetime.now(HOME_TZ).strftime("%Y-%m-%d %H:%M"),
+        "image": f"{name}.jpg", "width": size, "height": size,
+        "disc": {"cx": (size - 1) / 2, "cy": (size - 1) / 2, "r": R},
+        "projection": ("orthographic at the mean libration (the face seen when the libration is 0, 0): "
+                       "lunar north up, lunar east (Mare Crisium) right"),
+        "outlines": ("each piece's outline as rings of [x, y] in the image's pixels, origin top left; "
+                     "fill with the even-odd rule (a ring inside another is a hole)"),
+        "how": {"sun_altitude_best_deg": SUN_BEST, "sun_altitude_range_deg": [SUN_LOW, SUN_HIGH],
+                "brightness": f"matched to the base over {LEVEL_SCALE:.0%} of the radius",
+                "jpeg": {"tone_k": mf.TONE_K, "sharpen": sh}},
+        "pieces": entries,
+    }
+    (out / f"{name}.json").write_text(json.dumps(doc, indent=1) + "\n")
+    return doc
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("data", type=Path)
+    ap.add_argument("--radius", type=int, default=1600, help="the Moon's radius on the composite, pixels")
+    args = ap.parse_args()
+    data = args.data.expanduser().resolve()
+    R = args.radius
+    size = 2 * R + 2 * int(0.03 * R)
+    pieces, base_name = discover(data)
+    ok = []
+    for p in pieces:
+        if not p.time:
+            print(f"{p.id}: no time; left out")
+            continue
+        p.face = facing(p.time)
+        if not p.face:
+            sys.exit("No site (config/site.local.toml): the ephemeris needs it.")
+        try:
+            load(p)
+            orient(p)
+        except Exception as e:  # noqa: BLE001 - one bad piece shouldn't stop the rest
+            print(f"{p.id}: left out ({e})")
+            continue
+        project(p, R, size)
+        ok.append(p)
+        lib = p.face.libration
+        print(f"{p.id}: {p.camera}, {p.face.lit_percent:.0f}% lit, {'waxing' if p.face.waxing else 'waning'}, "
+              f"libration {lib[0]:+.1f}° {lib[1]:+.1f}°, r {p.circle[2]:.0f} px, north {p.north:.1f}° ({p.north_how})")
+    # Every piece is matched, crater by crater, to pieces already placed,
+    # starting from the anchor: the mosaic whose turn the bright limb
+    # measured, most lit. Each is tried against the placed pieces nearest
+    # it in the Sun's colongitude (alike in lighting), and the best match
+    # wins. A piece nothing matches is left out.
+    measured = [p for p in ok if "bright limb" in p.north_how]
+    if not measured:
+        sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
+    anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.face.lit_percent))
+    anchor.north_how += "; the anchor"
+    placed, waiting = [anchor], [p for p in ok if p is not anchor]
+
+    def colong_gap(a, b):
+        return abs((a.face.colongitude - b.face.colongitude + 180) % 360 - 180)
+
+    progress = True
+    while waiting and progress:
+        progress = False
+        for p in sorted(waiting, key=lambda p: min(colong_gap(p, q) for q in placed)):
+            best = None
+            for q in sorted(placed, key=lambda q: colong_gap(p, q))[:4]:
+                m = match(p, q, size)
+                if m and m["craters"] >= MIN_CRATERS and (best is None or m["craters"] > best[0]["craters"]):
+                    best = (m, q)
+            if not best:
+                continue
+            m, q = best
+            first = m
+            for _ in range(4):
+                correct(p, m, R)
+                project(p, R, size)
+                m = match(p, q, size)
+                if not m or (abs(m["turn"]) < 0.05 and math.hypot(*m["shift"]) < 0.5 and abs(m["scale"] - 1) < 2e-4):
+                    break
+            p.north_how = (f"matched to {q.id} ({first['craters']} craters): turned {-first['turn']:+.2f}°, "
+                           f"size ×{1 / first['scale']:.3f}, moved {math.hypot(*first['shift']):.0f} px")
+            if m and (abs(m["turn"]) > 0.3 or math.hypot(*m["shift"]) > 3):
+                print(f"{p.id}: left out (matching to {q.id} didn't settle: {m['turn']:+.2f}°, "
+                      f"{math.hypot(*m['shift']):.1f} px off)")
+                waiting.remove(p)
+                continue
+            print(f"{p.id}: {p.north_how}")
+            placed.append(p)
+            waiting.remove(p)
+            progress = True
+    for p in waiting:
+        print(f"{p.id}: left out (no piece's craters matched it)")
+    for p in placed:
+        for n in p.notes:
+            print(f"{p.id}: {n}")
+    ok = placed
+    base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
+    out = data / "Composite"
+    out.mkdir(exist_ok=True)
+    for lighting, waxing in (("waxing", True), ("waning", False)):
+        group = [p for p in ok if p is not base and p.face.waxing == waxing]
+        if not group:
+            continue
+        doc = build(lighting, base, group, R, size, out)
+        used = [e for e in doc["pieces"]]
+        print(f"\n{lighting}: {len(used)} pieces show — " + ", ".join(f"{e['id']} {e['share_of_disc']:.0%}" for e in used))
+    print(f"Wrote {out}")
+
+
+if __name__ == "__main__":
+    main()
