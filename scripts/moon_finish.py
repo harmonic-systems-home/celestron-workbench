@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy>=1.26", "tifffile>=2024.1", "imagecodecs>=2024.1", "pillow>=10",
-#                 "matplotlib>=3.8", "astropy>=6.0"]
+#                 "matplotlib>=3.8", "astropy>=6.0", "scipy>=1.11"]
 # ///
 """Finishes Moon Mosaic run folders: the layout, a JPEG, a report and the run log.
 
@@ -168,8 +168,9 @@ def commit_line(h: str) -> str:
         capture_output=True, text=True).stdout.strip()
 
 
-def moon(t: dt.datetime) -> dict | None:
-    """The Moon's height, phase and lit share at the site at t."""
+def _moon_sun(t: dt.datetime):
+    """The site, the time, and the Moon and Sun from there at t (astropy),
+    or None without a site."""
     site = REPO / "config" / "site.local.toml"
     if not site.exists():
         return None
@@ -177,7 +178,7 @@ def moon(t: dt.datetime) -> dict | None:
     import warnings
 
     from astropy import units as u
-    from astropy.coordinates import AltAz, EarthLocation, get_body, get_sun
+    from astropy.coordinates import EarthLocation, get_body, get_sun
     from astropy.time import Time
     from astropy.utils import iers
 
@@ -190,7 +191,37 @@ def moon(t: dt.datetime) -> dict | None:
     warnings.filterwarnings("ignore")
     loc = EarthLocation(lat=s["latitude"] * u.deg, lon=s["longitude"] * u.deg)
     tt = Time(t)
-    m, sun = get_body("moon", tt, loc), get_sun(tt)
+    return loc, tt, get_body("moon", tt, loc), get_sun(tt)
+
+
+def bright_limb(t: dt.datetime) -> dict | None:
+    """Where the Moon's bright limb points at t, as seen with altitude up:
+    degrees clockwise from up, and the phase angle (0 full, 180 new). The
+    bright limb's position angle from north, less the parallactic angle
+    (the turn between north and up)."""
+    ms = _moon_sun(t)
+    if not ms:
+        return None
+    loc, tt, m, sun = ms
+    a, d, sa, sd = m.ra.rad, m.dec.rad, sun.ra.rad, sun.dec.rad
+    chi = math.atan2(math.cos(sd) * math.sin(sa - a),
+                     math.sin(sd) * math.cos(d) - math.cos(sd) * math.sin(d) * math.cos(sa - a))
+    h = tt.sidereal_time("apparent", longitude=loc.lon).rad - a
+    lat = loc.lat.rad
+    q = math.atan2(math.sin(h), math.tan(lat) * math.cos(d) - math.sin(d) * math.cos(h))
+    elong = sun.separation(m).rad
+    phase = math.atan2(sun.distance.au * math.sin(elong), m.distance.au - sun.distance.au * math.cos(elong))
+    return {"clockwise_from_up": math.degrees(q - chi) % 360, "phase_angle": math.degrees(phase)}
+
+
+def moon(t: dt.datetime) -> dict | None:
+    """The Moon's height, phase and lit share at the site at t."""
+    ms = _moon_sun(t)
+    if not ms:
+        return None
+    from astropy.coordinates import AltAz
+
+    loc, tt, m, sun = ms
     aa = m.transform_to(AltAz(obstime=tt, location=loc))
     alt = aa.alt.deg
     elong = sun.separation(m).rad
@@ -318,7 +349,183 @@ def flatten_tiff(src: Path) -> None:
     print(f"{src.parent.name}: {src.name} flattened onto a black sky (its level taken off).")
 
 
-def make_jpeg(folder: Path) -> Path | None:
+def lit_direction(lum, covered) -> dict | None:
+    """Where the bright limb points in an image, degrees clockwise from up.
+    The lit half of the limb always spans 180°, cusp to cusp, whatever the
+    phase, and the bright limb's direction is its middle. So: the limb's
+    circle from the lit area's sharp edge (the terminator's is soft), then
+    the brightness just inside it all the way round, and the middle of the
+    lit arc. The cusps are faint but the same on both sides; the maria's
+    darkness, which pulls a fit of the whole lit shape, doesn't reach the
+    limb's brightness much. None when the lit arc isn't about 180° (near
+    full or new, or the cusps not covered)."""
+    import numpy as np
+    from scipy import ndimage as nd
+
+    k = max(1, round(max(lum.shape) / 1500))
+    a = nd.gaussian_filter(lum[::k, ::k].astype(np.float32), 1.0)
+    cov = nd.binary_erosion(covered[::k, ::k], iterations=4)
+    lit = cov & (a > 0.25 * np.percentile(a[cov], 99.5))
+    lit = nd.binary_opening(lit, iterations=2)
+    lab, n = nd.label(lit)
+    if not n:
+        return None
+    lit = nd.binary_fill_holes(lab == np.bincount(lab.ravel())[1:].argmax() + 1)
+    edge = lit & ~nd.binary_erosion(lit) & nd.binary_erosion(cov, iterations=3)
+    g = np.hypot(nd.sobel(a, 0), nd.sobel(a, 1))
+    ys, xs = np.nonzero(edge)
+    sharp = g[ys, xs] > np.percentile(g[ys, xs], 50)
+    xs, ys = xs[sharp].astype(float), ys[sharp].astype(float)
+    if len(xs) < 50:
+        return None
+    rng, best = np.random.default_rng(0), None
+    for _ in range(2000):
+        i = rng.choice(len(xs), 3, replace=False)
+        try:
+            cx, cy, c = np.linalg.solve(np.c_[2 * xs[i], 2 * ys[i], np.ones(3)], xs[i] ** 2 + ys[i] ** 2)
+        except np.linalg.LinAlgError:
+            continue
+        r = math.sqrt(max(c + cx * cx + cy * cy, 0))
+        inl = np.abs(np.hypot(xs - cx, ys - cy) - r) < 1.5
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    cx, cy, c = np.linalg.lstsq(np.c_[2 * xs[best], 2 * ys[best], np.ones(best.sum())],
+                                xs[best] ** 2 + ys[best] ** 2, rcond=None)[0]
+    r = math.sqrt(c + cx * cx + cy * cy)
+    # The brightness just inside the limb, every 0.1°, clockwise from up.
+    th = np.radians(np.arange(3600) / 10)
+    ring = np.mean([nd.map_coordinates(a, [cy - f * r * np.cos(th), cx + f * r * np.sin(th)], order=1)
+                    for f in (0.975, 0.98, 0.985, 0.99)], axis=0)
+    inside = nd.map_coordinates(cov.astype(np.float32), [cy - 0.98 * r * np.cos(th), cx + 0.98 * r * np.sin(th)], order=0)
+    ring = nd.uniform_filter1d(ring, 15, mode="wrap")
+    on = ring > 0.1 * np.percentile(ring, 95)
+    if on.all() or not on.any():
+        return None
+    # The longest run lit, round the circle.
+    start = int(np.argmin(on))  # an unlit place to start from
+    r_on = np.roll(on, -start)
+    runs, run0 = [], None
+    for i, v in enumerate(np.append(r_on, False)):
+        if v and run0 is None:
+            run0 = i
+        elif not v and run0 is not None:
+            runs.append((run0, i))
+            run0 = None
+    s0, s1 = max(runs, key=lambda q: q[1] - q[0])
+    span = (s1 - s0) / 10
+    ends = [(start + s0) % 3600, (start + s1 - 1) % 3600]
+    if not all(inside[e] for e in ends) or not 160 <= span <= 200:
+        return None
+    mid = ((start + (s0 + s1 - 1) / 2) % 3600) / 10
+    return {"clockwise_from_up": mid, "lit_arc_deg": round(span, 1), "radius_px": round(r * k)}
+
+
+def turn_to_zenith(src: Path, run: dict) -> None:
+    """Turns the mosaic so the zenith is up, as the Moon looked in the sky.
+    moon_process.py turns it by whole quarter turns from what Orient Camera
+    measured; that leaves the remainder (6° to 10° in December 2026), and
+    Orient Camera measures against the mount's axes, which lean with the
+    tripod. The Moon itself says which way is up: its bright limb points
+    where the ephemeris says at the middle of the capture. Once per stitch:
+    a TIFF fresh from the stitch still has its alpha; a flattened one is
+    turned only if it never was."""
+    import numpy as np
+    import tifffile
+    from scipy import ndimage as nd
+
+    fin_path = src.parent / "processing" / "finish.json"
+    fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
+    with tifffile.TiffFile(src) as t:
+        has_alpha = bool(t.pages[0].extrasamples)
+    if ("zenith_turn" in fin and not has_alpha) or not run.get("first_tile") or run.get("simulated"):
+        return
+    mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
+    sky = bright_limb(mid)
+    if not sky:
+        return
+    img = tifffile.imread(src)
+    if img.ndim == 2:
+        img = img[..., None]
+    top = 65535.0 if img.dtype == np.uint16 else 255.0
+    colour = img[..., :-1] if has_alpha else img
+    lum = colour.mean(axis=-1)
+    covered = img[..., -1] > top / 2 if has_alpha else np.ones(lum.shape, bool)
+    seen = lit_direction(lum, covered) if sky["phase_angle"] > 25 else None
+    record = {"expected_deg": round(sky["clockwise_from_up"], 1), "phase_angle": round(sky["phase_angle"], 1),
+              "at": local(mid, "%Y-%m-%d %H:%M:%S")}
+    if not seen:
+        note_finish(src.parent, zenith_turn={**record, "turned_deg": 0,
+                                             "why_not": "no clear lit arc, cusp to cusp"})
+        print(f"{src.parent.name}: left as stitched (couldn't find the bright limb's direction).")
+        return
+    turn = (sky["clockwise_from_up"] - seen["clockwise_from_up"] + 180) % 360 - 180
+    record.update(measured_deg=round(seen["clockwise_from_up"], 1), lit_arc_deg=seen["lit_arc_deg"],
+                  turned_deg=round(turn, 1))
+    if abs(turn) >= 0.3:
+        # scipy turns counterclockwise as displayed for a positive angle.
+        planes = [nd.rotate(img[..., c].astype(np.float32), -turn, reshape=True,
+                            order=1 if has_alpha and c == img.shape[-1] - 1 else 3, mode="constant", cval=0)
+                  for c in range(img.shape[-1])]
+        out = np.stack(planes, axis=-1)
+        reach = nd.rotate(np.ones(lum.shape, np.float32), -turn, reshape=True, order=1) > 0.5
+        if has_alpha:
+            reach &= out[..., -1] > 0
+        rows, cols = np.nonzero(reach.any(axis=1))[0], np.nonzero(reach.any(axis=0))[0]
+        out = out[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+        out = out.clip(0, top).round().astype(img.dtype)
+        grey = out.shape[-1] - (1 if has_alpha else 0) == 1
+        extras = ["unassalpha"] if has_alpha else None
+        tifffile.imwrite(src, out if out.shape[-1] > 1 else out[..., 0],
+                         photometric="minisblack" if grey else "rgb", extrasamples=extras, compression="lzw")
+    note_finish(src.parent, zenith_turn=record)
+    print(f"{src.parent.name}: turned {abs(turn):.1f}° {'clockwise' if turn > 0 else 'counterclockwise'} "
+          f"to put the zenith up (bright limb {seen['clockwise_from_up']:.1f}° → {sky['clockwise_from_up']:.1f}°).")
+
+
+SHARPEN_SIGMA = 1.5
+SHARPEN_NOISE = 0.008  # of the Moon's typical brightness: 2026-12-17's comparison
+SHARPEN_MAX = 8.0
+
+
+def flat_noise(img, lit) -> float:
+    """The noise in the Moon's smoothest lit places (the quietest 5%): a
+    robust spread of the fine residual there."""
+    import numpy as np
+    from scipy import ndimage as nd
+
+    hp = img - nd.uniform_filter(img, 5)
+    loc = nd.uniform_filter(np.abs(hp), 21)
+    q = lit & (loc <= np.percentile(loc[lit], 5))
+    return float(1.4826 * np.median(np.abs(hp[q] - np.median(hp[q]))))
+
+
+def sharpen(lum):
+    """An unsharp mask (Gaussian σ 1.5 px) as strong as the stack's noise
+    allows: the amount that brings the noise in the smoothest lit places to
+    0.8% of the Moon's typical brightness, at most ×8. On 2026-12-16's
+    stacks that was ×6; ×10 (1.2%) made the maria grainy and rang at the
+    limb. Returns the image and what was done."""
+    import numpy as np
+    from scipy import ndimage as nd
+
+    lit = lum > 0.3 * np.percentile(lum, 99)
+    level = float(np.median(lum[lit]))
+    blur = nd.gaussian_filter(lum, SHARPEN_SIGMA)
+    before = flat_noise(lum, lit)
+    lo, hi = 0.0, SHARPEN_MAX
+    if flat_noise(lum + hi * (lum - blur), lit) <= SHARPEN_NOISE * level:
+        lo = hi
+    else:
+        for _ in range(20):
+            k = (lo + hi) / 2
+            lo, hi = (k, hi) if flat_noise(lum + k * (lum - blur), lit) <= SHARPEN_NOISE * level else (lo, k)
+    out = lum + lo * (lum - blur)
+    return out, {"sigma_px": SHARPEN_SIGMA, "amount": round(lo, 2),
+                 "noise_before_pct": round(100 * before / level, 2),
+                 "noise_after_pct": round(100 * flat_noise(out, lit) / level, 2)}
+
+
+def make_jpeg(folder: Path, run: dict | None = None) -> Path | None:
     """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): greyscale,
     stretched by TONE_K, quality 95. No Orientation tag (2026-11-18: one
     made viewers turn it). The colour camera adds only noise in colour, so
@@ -331,8 +538,12 @@ def make_jpeg(folder: Path) -> Path | None:
         src = pngs[-1]
     out = src.with_suffix(".jpg")
     if src.suffix == ".tif":
+        turn_to_zenith(src, run or {})
         flatten_tiff(src)
-    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+    fin_path = folder / "processing" / "finish.json"
+    fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
+    current = fin.get("jpeg", {}).get("sharpen") or src.suffix != ".tif"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime and current:
         return out
     import numpy as np
     from PIL import Image
@@ -349,12 +560,16 @@ def make_jpeg(folder: Path) -> Path | None:
     black = np.percentile(lum, 5)
     lit = lum[lum > black + 0.1 * (lum.max() - black)]
     white = np.percentile(lit, 99.95) if lit.size else lum.max()
+    sharpened = None
+    if src.suffix == ".tif":  # a hand-made PNG is already finished
+        lum, sharpened = sharpen(lum)
     x = np.clip((lum - black) / max(white - black, 1.0), 0, None)
     y = np.log1p(TONE_K * x) / np.log1p(TONE_K)
     Image.fromarray((y.clip(0, 1) * 255 + 0.5).astype(np.uint8), "L").save(out, quality=JPEG_QUALITY)
     top = 65535.0 if lum.max() > 255 else 255.0
     note_finish(folder, jpeg={"black": round(float(black)), "white": round(float(white)), "full_scale": int(top),
-                              "tone_k": TONE_K, "quality": JPEG_QUALITY, "greyscale": True})
+                              "tone_k": TONE_K, "quality": JPEG_QUALITY, "greyscale": True,
+                              "sharpen": sharpened})
     print(f"{folder.name}: wrote {out.name}.")
     return out
 
@@ -511,7 +726,7 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
                    + (f" (quick stack for {len(stitch['quick_stacked'])} with too little to align on)" if stitch.get("quick_stacked") else "")),
                   ("", "2. Place tiles from the images (every overlapping pair)"),
                   ("", "3. Stitch with Hugin (seeded from the log; nearest-feature seams)"),
-                  ("", "4. Balance colour; turn to the sky's view, altitude up")]
+                  ("", "4. Balance colour; turn to the sky's view, altitude up, by quarter turns")]
             if "pairs_matched" in stitch:
                 pl.append(("Matches", f"{stitch['pairs_matched']} pairs, {stitch['pairs_agree']} agree; "
                            f"{stitch['tiles_placed_by_images']} tiles placed by them"))
@@ -609,6 +824,13 @@ def finishing_lines(fin: dict) -> list[tuple[str, str]]:
                       + (f"the sky's level ({level}) taken off, so the sky is black and what no tile covered is 0"
                          if fin.get("sky_subtracted") else
                          f"what no tile covered filled with the sky's own level ({level}), not transparent")))
+    z = fin.get("zenith_turn")
+    if z and z.get("turned_deg"):
+        d = z["turned_deg"]
+        lines.append(("Zenith up", f"turned {abs(d):.1f}° {'clockwise' if d > 0 else 'counterclockwise'}: the bright limb "
+                      f"pointed {z['measured_deg']:.1f}° clockwise from up, the ephemeris says {z['expected_deg']:.1f}° at {z['at'][11:16]}"))
+    elif z:
+        lines.append(("Zenith up", f"left as stitched ({z.get('why_not', 'within 0.3°')})"))
     j = fin.get("jpeg")
     if j:
         top, k = j["full_scale"], j["tone_k"]
@@ -620,6 +842,11 @@ def finishing_lines(fin: dict) -> list[tuple[str, str]]:
             ("Tone curve", f"y = ln(1 + {k:g}x) / ln(1 + {k:g}); mid-greys at 15% raised ×{lift:.1f}, highlights kept"),
             ("", "Close to Apple Photos' Brilliance 0.96, Brightness 0.30, Contrast −0.15, Black & White"),
         ]
+        sh = j.get("sharpen")
+        if sh:
+            lines.append(("Sharpening", f"unsharp mask, Gaussian σ {sh['sigma_px']:g} px, ×{sh['amount']:g}: noise in the "
+                          f"smoothest lit places {sh['noise_before_pct']:.2f}% → {sh['noise_after_pct']:.2f}% of the Moon's "
+                          f"brightness (JPEG only; the TIFF is unsharpened)"))
     return lines
 
 
@@ -862,7 +1089,7 @@ def finish(folder: Path, write_log: bool) -> None:
     entry, issues = (update_log(data, run, folder) if write_log else ({}, {}))
     if not run.get("sers"):
         return
-    jpeg = make_jpeg(folder)
+    jpeg = make_jpeg(folder, run)
     path = data / "Run log.json"
     equipment = json.loads(path.read_text()).get("equipment", {}) if path.exists() else {}
     if not write_log and path.exists():
