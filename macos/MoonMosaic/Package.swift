@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "MoonMosaic", targets: ["MoonMosaic"]),
         .executable(name: "MoonMosaicSynth", targets: ["MoonMosaicSynth"]),
         .executable(name: "MoonMosaicRehearse", targets: ["MoonMosaicRehearse"]),
+        .executable(name: "MoonMosaicReplay", targets: ["MoonMosaicReplay"]),
     ],
     targets: [
         // The Rust adapter's C interface (rust/crates/mount-ffi).
@@ -34,6 +35,9 @@ let package = Package(
         .executableTarget(name: "MoonMosaicSynth", dependencies: ["MoonMosaicCore"]),
         // The test runner: the flow on the simulator for many seeded scenarios.
         .executableTarget(name: "MoonMosaicRehearse", dependencies: ["MoonMosaicCore"]),
+        // The field preview rebuilt from a run's saved tiles, to check it
+        // against the desktop stitch.
+        .executableTarget(name: "MoonMosaicReplay", dependencies: ["MoonMosaicCore"]),
         .testTarget(name: "MoonMosaicCoreTests", dependencies: ["MoonMosaicCore"]),
     ]
 )

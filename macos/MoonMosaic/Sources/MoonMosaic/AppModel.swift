@@ -1698,9 +1698,8 @@ final class AppModel {
                         otherSeconds: max(0, secs - Double(done) * self.videoSeconds),
                         folder: runFolder.lastPathComponent))
                 self.saveRunRecord()
-                self.makePreview()
-                self.savePreview(in: runFolder, redo: tiles != nil)
                 self.showPreviewRequest += 1
+                self.makePreview { [weak self] in self?.savePreview(in: runFolder, redo: tiles != nil) }
             }
         }
     }
@@ -1748,20 +1747,53 @@ final class AppModel {
         }
     }
 
-    func makePreview() {
+    /// The preview, made off the main thread (lining up the tiles takes a
+    /// few seconds, up to half a minute for the ASI662's 60 tiles on the
+    /// laptop); `then` runs once it's shown.
+    func makePreview(then: (@MainActor () -> Void)? = nil) {
         guard let session, let plan = session.plan else { return }
-        let preview = MosaicPreview.make(
-            plan: plan, stacks: session.stacks, states: session.states)
-        self.preview = preview
-        previewImage = Imaging.image(
-            width: preview.width, height: preview.height, values: preview.pixels)
+        let (stacks, states, sun) = (session.stacks, session.states, session.sunInPlan())
+        say("Preview: lining the tiles up by their overlaps…")
+        Task.detached(priority: .userInitiated) {
+            let preview = MosaicPreview.make(plan: plan, stacks: stacks, states: states, sun: sun)
+            let image = Imaging.preview(preview)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.preview = preview
+                self.previewImage = image
+                self.reportPreview(preview, tiles: plan.tiles.count)
+                then?()
+            }
+        }
+    }
+
+    private func reportPreview(_ preview: MosaicPreview, tiles: Int) {
         let flagged = preview.missing.count + preview.failed.count + preview.soft.count
         say(
             flagged == 0
-                ? "Preview: all \(plan.tiles.count) tiles look good."
+                ? "Preview: all \(tiles) tiles look good."
                 : "Preview: \(preview.missing.count) missing, \(preview.failed.count) failed, \(preview.soft.count) soft. Select them and press Redo."
         )
-        selected = Set(preview.missing + preview.failed + preview.soft)
+        var redo = Set(preview.missing + preview.failed + preview.soft)
+        if let r = preview.registration {
+            let taken = preview.rects.count - preview.missing.count - preview.failed.count
+            let limb = r.limbPlaced.isEmpty ? "" : ", \(r.limbPlaced.count) by the limb"
+            say("Preview: \(r.placed.count) of \(taken) tiles lined up by their overlaps\(limb).")
+        }
+        if let c = preview.coverage {
+            let rough = c.limbFitted ? "" : " (the limb couldn't be fitted: a rough check)"
+            if c.gaps.isEmpty {
+                say("Preview: the sunlit Moon is all covered\(rough).")
+            } else {
+                let near = Array(Set(c.gaps.prefix(3).flatMap(\.tiles))).sorted()
+                say(
+                    String(
+                        format: "Preview: %.1f%% of the sunlit Moon not covered (red), near tiles %@%@. Select them and press Redo, or run again.",
+                        100 * c.gapFraction, near.map(String.init).joined(separator: ", "), rough))
+                redo.formUnion(near)
+            }
+        }
+        selected = redo
     }
 
     // MARK: - Updates
@@ -2075,6 +2107,26 @@ enum LinkAlarm: Equatable {
 
 /// Grey images for the screen.
 enum Imaging {
+    /// The preview: grey, with the sunlit Moon no tile covers in red.
+    static func preview(_ p: MosaicPreview) -> CGImage? {
+        guard p.width > 0, p.height > 0 else { return nil }
+        var rgb = [UInt8](repeating: 0, count: p.width * p.height * 3)
+        let mask = p.coverage?.mask
+        for i in 0..<(p.width * p.height) {
+            let v = UInt8(max(0, min(255, p.pixels[i] * 255)))
+            if mask?[i] == true {
+                (rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]) = (220, 30, 30)
+            } else {
+                (rgb[3 * i], rgb[3 * i + 1], rgb[3 * i + 2]) = (v, v, v)
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(rgb) as CFData) else { return nil }
+        return CGImage(
+            width: p.width, height: p.height, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: 3 * p.width,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: 0), provider: provider,
+            decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
     static func image(fromFrame f: Frame) -> CGImage? {
         // 4× binned for speed.
         let (w, h) = (f.width / 4, f.height / 4)

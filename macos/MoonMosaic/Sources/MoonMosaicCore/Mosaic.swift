@@ -91,6 +91,15 @@ public struct Tile: Sendable, Equatable, Identifiable {
     /// Whether the survey saw sunlit Moon in the tile (true without a
     /// survey). Dark tiles are left for an earthshine pass.
     public var lit: Bool = true
+
+    public init(id: Int, row: Int, column: Int, center: PixelOffset, pointing: SkyOffset, lit: Bool = true) {
+        self.id = id
+        self.row = row
+        self.column = column
+        self.center = center
+        self.pointing = pointing
+        self.lit = lit
+    }
 }
 
 public struct MosaicPlan: Sendable, Equatable {
@@ -99,6 +108,14 @@ public struct MosaicPlan: Sendable, Equatable {
     public let moonRadiusPixels: Double
     public let frameWidth: Int
     public let frameHeight: Int
+
+    public init(tiles: [Tile], overlap: Double, moonRadiusPixels: Double, frameWidth: Int, frameHeight: Int) {
+        self.tiles = tiles
+        self.overlap = overlap
+        self.moonRadiusPixels = moonRadiusPixels
+        self.frameWidth = frameWidth
+        self.frameHeight = frameHeight
+    }
 }
 
 public enum MosaicPlanner {

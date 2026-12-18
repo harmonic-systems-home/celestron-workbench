@@ -263,6 +263,22 @@ public final class MosaicSession: @unchecked Sendable {
         }
     }
 
+    /// Toward the Sun as the plan's pixels see the Moon: x, y in the camera
+    /// frame (where the bright limb points, by the phase angle's sine), z
+    /// toward us (its cosine); nil before the camera is oriented.
+    public func sunInPlan() -> (x: Double, y: Double, z: Double)? {
+        guard let calibration else { return nil }
+        return Self.sunInPlan(phase: Ephemeris.phase(at: clock(), from: settings.site), calibration: calibration)
+    }
+
+    public static func sunInPlan(phase: Ephemeris.Phase, calibration: CameraCalibration) -> (x: Double, y: Double, z: Double) {
+        // A part of the Moon at sky offset s shows at −M·s.
+        let p = calibration.image(for: SkyOffset(x: phase.brightLimb.x, y: phase.brightLimb.y))
+        let n = max(1e-12, hypot(p.x, p.y))
+        let i = phase.phaseAngleDeg * .pi / 180
+        return (-p.x / n * sin(i), -p.y / n * sin(i), cos(i))
+    }
+
     /// The map from sky offsets to image pixels in use: the calibration, or
     /// before one the focal-length guess turned as the search found it.
     public var imageMap: CameraCalibration {
