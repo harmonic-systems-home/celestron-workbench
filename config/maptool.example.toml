@@ -1,0 +1,15 @@
+# Where moon_composite.py finds maptool (map-generation-toolset), which
+# renders each registered Moon image's companions: "<stem> render.jpg" (grey,
+# the photo's Sun, cast shadows, albedo) and "<stem> elevation.jpg" (coloured
+# by height), in the photo's own pixel grid.
+#
+# Copy this file to config/maptool.local.toml, which git ignores, and fill in
+# your paths. Without it (or with a path that doesn't exist) the composite is
+# made as before and the companions are skipped with a warning.
+
+# The maptool executable, e.g. the one in its conda environment.
+executable = "/path/to/envs/maptool/bin/maptool"
+
+# maptool's data folder (its --cache-dir); the Moon data (~1.2 GB) is kept in
+# its cache/moon/.
+data_dir = "/path/to/map-generation-toolset/data"
