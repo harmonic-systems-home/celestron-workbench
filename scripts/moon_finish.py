@@ -290,6 +290,16 @@ TONE_K = 3.0
 JPEG_QUALITY = 95
 
 
+# moon_composite.py's maptool companions, "<stem> render.jpg" and
+# "<stem> elevation.jpg", sit beside the photos; globs for photos skip them.
+COMPANION_SUFFIXES = (" render", " elevation")
+
+
+def dwarf_photos(folder: Path) -> list[Path]:
+    """The DWARF 3 JPEGs in a run folder, not their companions."""
+    return sorted(p for p in folder.glob("DWARF_*.jpg") if not p.stem.endswith(COMPANION_SUFFIXES))
+
+
 def note_finish(folder: Path, **kw) -> None:
     """processing/finish.json: what the finishing steps did to the image,
     for the report. A value of None removes its key."""
@@ -724,7 +734,7 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             ax.imshow(im, cmap="gray", vmin=0, vmax=255, interpolation="none")
             ax.axis("off")
             ax.set_title("final mosaic", fontsize=8.5, color="#555")
-        dwarf = sorted(folder.glob("DWARF_*.jpg"))
+        dwarf = dwarf_photos(folder)
         if dwarf:
             ax = fig.add_axes([0.365, 0.69, 0.27, 0.21])
             ax.imshow(moon_crop(dwarf[0]), interpolation="none")

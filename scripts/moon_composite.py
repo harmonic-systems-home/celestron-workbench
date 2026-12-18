@@ -63,7 +63,9 @@ Composite/), listed under "companions" beside its "selenographic"; paths are
 relative to the run folder in finish.json, to Composite/ in
 selenographic.json. They are made again only when the coordinates change.
 Without maptool, or when a render fails, the composite is made anyway and
-the image has no "companions". --no-companions skips them.
+the image has no "companions". --no-companions skips them;
+--redo-companions makes them all again (after a maptool fix that changes the
+pixels but not the geometry).
 """
 
 from __future__ import annotations
@@ -285,7 +287,7 @@ def discover(data: Path) -> tuple[list[Piece], str | None]:
                             blend=name in chosen))
     seen_dwarf = set()
     for folder in sorted(p for p in data.iterdir() if p.is_dir() and mf.RUN.match(p.name)):
-        for d in sorted(folder.glob("DWARF_*.jpg")):
+        for d in mf.dwarf_photos(folder):
             if d.stem in seen_dwarf or d.name in exclude:
                 continue
             seen_dwarf.add(d.stem)
@@ -969,7 +971,8 @@ def maptool() -> tuple[str, str] | None:
     return str(exe), str(data)
 
 
-def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] | None) -> dict | None:
+def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] | None,
+               redo: bool = False) -> dict | None:
     """The image's render and elevation companions, made by maptool unless
     the ones there already have this geometry; their paths, or None. A
     missing maptool or a failed render warns and gives None."""
@@ -984,7 +987,7 @@ def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] |
                    and bool(old["geometry"].get("mirrored")) == bool(d.get("mirrored")))
     except (OSError, ValueError, KeyError, TypeError):
         current = False
-    if not current:
+    if redo or not current:
         if not tool or not p.size:
             return None
         exe, cache = tool
@@ -1008,7 +1011,8 @@ def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] |
     return {k: os.path.relpath(v, base) for k, v in files.items()}
 
 
-def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_companions: bool = True) -> None:
+def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_companions: bool = True,
+                        redo: bool = False) -> None:
     """Each mosaic's in its run's processing/finish.json; the DWARF
     images' in Composite/selenographic.json, by journal key (else file
     name), in the pixels of the image named. Each with its companions,
@@ -1017,7 +1021,7 @@ def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_compani
     dwarf = {}
     for p in pieces:
         d = selenographic(p)
-        c = companions(p, d, data, out, tool) if with_companions else None
+        c = companions(p, d, data, out, tool, redo) if with_companions else None
         if p.kind == "mosaic":
             mf.note_finish(p.source.parent, selenographic=d, companions=c)
         else:
@@ -1034,6 +1038,7 @@ def main() -> None:
     ap.add_argument("data", type=Path)
     ap.add_argument("--radius", type=int, default=1600, help="the Moon's radius on the composite, pixels")
     ap.add_argument("--no-companions", action="store_true", help="don't make the maptool render and elevation images")
+    ap.add_argument("--redo-companions", action="store_true", help="make every image's companions again")
     args = ap.parse_args()
     data = args.data.expanduser().resolve()
     R = args.radius
@@ -1069,7 +1074,7 @@ def main() -> None:
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"
     out.mkdir(exist_ok=True)
-    write_selenographic(ok, data, out, not args.no_companions)
+    write_selenographic(ok, data, out, not args.no_companions, args.redo_companions)
     for lighting, waxing in (("waxing", True), ("waning", False)):
         group = [p for p in ok if p is not base and p.blend and p.face.waxing == waxing]
         if not group:
