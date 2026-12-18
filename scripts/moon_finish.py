@@ -12,7 +12,7 @@ A data folder means every run folder in it (named by local time, as
 2026-11-25_20-41). For each run:
 
 1. A run with no tiles is renamed "<name> (no capture)" and left at that.
-2. The capture (tile SERs, session.ndjson, log.txt, run-record.json) moves
+2. The capture (tile SERs, session.ndjson, log.txt, run-record.json, the app's preview*.png) moves
    into captures/; processing/ keeps the stitch's work files. At the top:
    Moon_<name>.tif (from moon_process.py), Moon_<name>.jpg and report.pdf.
 3. report.pdf: what was captured (version, camera, exposure, the Moon's
@@ -262,7 +262,8 @@ def tidy(folder: Path) -> Path:
                 print(f"{folder.name}: no tiles; renamed \"{new.name}\".")
                 return new
         return folder
-    moving = top_sers + [folder / f for f in CAPTURE_FILES if (folder / f).exists()]
+    moving = top_sers + [folder / f for f in CAPTURE_FILES if (folder / f).exists()] \
+        + sorted(folder.glob("preview*.png"))  # the app's end-of-capture preview
     if moving:
         cap.mkdir(exist_ok=True)
         for f in moving:

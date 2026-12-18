@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import Observation
 import MoonMosaicCore
 
@@ -1698,6 +1699,7 @@ final class AppModel {
                         folder: runFolder.lastPathComponent))
                 self.saveRunRecord()
                 self.makePreview()
+                self.savePreview(in: runFolder, redo: tiles != nil)
                 self.showPreviewRequest += 1
             }
         }
@@ -1723,6 +1725,27 @@ final class AppModel {
         let tiles = selected.sorted()
         selected = []
         start(tiles: tiles)
+    }
+
+    /// Keeps the preview shown at the end of a capture in the run folder
+    /// (preview.png; a redo's as preview-redo-HH-mm.png), to set beside the
+    /// stitch later: it places tiles where they were aimed, so a tile the
+    /// mount left short shows up offset in it.
+    private func savePreview(in folder: URL, redo: Bool) {
+        guard let image = previewImage else { return }
+        let f = DateFormatter()
+        f.dateFormat = "HH-mm"
+        let url = folder.appendingPathComponent(redo ? "preview-redo-\(f.string(from: Date())).png" : "preview.png")
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+            say("Couldn't save the preview.")
+            return
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        if CGImageDestinationFinalize(dest) {
+            say("Preview saved as \(url.lastPathComponent).")
+        } else {
+            say("Couldn't save the preview.")
+        }
     }
 
     func makePreview() {
