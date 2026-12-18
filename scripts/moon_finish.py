@@ -742,7 +742,7 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             ax.set_title(f"DWARF 3 for comparison ({dwarf[0].stem[17:].replace('-', ':')})", fontsize=8.5, color="#555")
         if plan:
             ax = fig.add_axes([0.66, 0.69, 0.27, 0.21])
-            draw_plan(ax, plan, run, offs)
+            draw_plan(ax, plan, run, offs, fin)
             ax.set_title("the plan  (red: not captured)", fontsize=7.5, color="#555")
             if offs:
                 plan_dot_key(fig.add_axes([0.70, 0.672, 0.19, 0.008]))
@@ -939,22 +939,48 @@ def moon_crop(path: Path):
 DOT_SCALE = 120  # arcsec: the plan's dot colours run from 0 to this
 
 
-def draw_plan(ax, plan: dict, run: dict, offs: dict) -> None:
-    from matplotlib.patches import Circle, Rectangle
-    import matplotlib.pyplot as plt
+def plan_view(plan: dict, fin: dict):
+    """How a plan position (camera pixels from the Moon's centre, y down)
+    lands on the final mosaic: the quarter turns and flips of moon_process.py's
+    to_sky_view (from the plan's calibration), then moon_finish's turn to put
+    the zenith up (finish.json's zenith_turn, clockwise). Without a
+    calibration, as planned."""
+    import numpy as np
 
+    cal = plan.get("calibration")
+    snap = np.eye(2)
+    if cal:
+        m = np.array([[cal["a"], cal["b"]], [cal["c"], cal["d"]]], float)
+        t = np.diag([1.0, -1.0]) @ -np.linalg.inv(m)
+        swap = abs(t[0, 1]) > abs(t[0, 0])
+        q = np.round(np.sign(t[:, ::-1] if swap else t))
+        snap = np.array([[0, q[0, 0]], [q[1, 1], 0]]) if swap else np.diag([q[0, 0], q[1, 1]])
+    a = math.radians((fin.get("zenith_turn") or {}).get("turned_deg", 0))
+    # Clockwise as displayed, with rows counting down.
+    turn = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    return turn @ snap
+
+
+def draw_plan(ax, plan: dict, run: dict, offs: dict, fin: dict | None = None) -> None:
+    """The plan's tiles as they lie on the final mosaic (see plan_view)."""
+    from matplotlib.patches import Circle, Polygon
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    v = plan_view(plan, fin or {})
     w, h = plan["frameWidth"], plan["frameHeight"]
     ax.set_facecolor("black")
     ax.add_patch(Circle((0, 0), plan["moonRadiusPixels"], fc="0.35", ec="0.6", lw=0.8))
     cmap = plt.get_cmap("viridis")
+    corners = np.array([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]])
     for t in plan["tiles"]:
-        cx, cy = t["center"]["x"], t["center"]["y"]
+        c = np.array([t["center"]["x"], t["center"]["y"]])
         got = run["_tiles"].get(t["id"], {}).get("state") == "done"
-        ax.add_patch(Rectangle((cx - w / 2, cy - h / 2), w, h, fill=False,
-                               ec="#f0a030" if got else "red", lw=0.6 if got else 1.4))
+        ax.add_patch(Polygon((c + corners) @ v.T, closed=True, fill=False,
+                             ec="#f0a030" if got else "red", lw=0.6 if got else 1.4))
         o = offs.get(t["id"])
         if got and o is not None:
-            ax.add_patch(Circle((cx, cy), min(w, h) * 0.12, fc=cmap(min(o / DOT_SCALE, 1)), ec="none"))
+            ax.add_patch(Circle(tuple(v @ c), min(w, h) * 0.12, fc=cmap(min(o / DOT_SCALE, 1)), ec="none"))
     r = plan["moonRadiusPixels"] + max(w, h)
     ax.set_xlim(-r, r)
     ax.set_ylim(r, -r)
