@@ -50,8 +50,9 @@ and each image's coordinates (selenographic: where its disc lies, which way
 lunar north points, the sub-Earth and sub-solar points): a mosaic's in its
 run's processing/finish.json, the DWARF images' in Composite/selenographic.json.
 
-With config/maptool.local.toml (see config/maptool.example.toml), each
-image whose coordinates are written also gets two companions from
+With --companions and config/maptool.local.toml (see
+config/maptool.example.toml), each image whose coordinates are written also
+gets two companions from
 `maptool moon`, in its own pixel grid and lit by its own Sun:
 
   <stem> render.jpg     grey, cast shadows, times the surface's albedo
@@ -63,9 +64,10 @@ Composite/), listed under "companions" beside its "selenographic"; paths are
 relative to the run folder in finish.json, to Composite/ in
 selenographic.json. They are made again only when the coordinates change.
 Without maptool, or when a render fails, the composite is made anyway and
-the image has no "companions". --no-companions skips them;
---redo-companions makes them all again (after a maptool fix that changes the
-pixels but not the geometry).
+the image has no "companions". They are off by default since 2026-12-18
+(lunar-observer stopped showing them); without --companions, those already
+made stay, listed as before. --redo-companions makes them all again (after a
+maptool fix that changes the pixels but not the geometry).
 """
 
 from __future__ import annotations
@@ -1018,16 +1020,24 @@ def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_compani
     name), in the pixels of the image named. Each with its companions,
     when they could be made."""
     tool = maptool() if with_companions else None
+    sj = out / "selenographic.json"
+    before = json.loads(sj.read_text()).get("images", {}) if sj.exists() else {}
     dwarf = {}
     for p in pieces:
         d = selenographic(p)
-        c = companions(p, d, data, out, tool, redo) if with_companions else None
+        key = p.journal or f"file:{p.source.name}"
+        if with_companions:
+            c = companions(p, d, data, out, tool, redo)
+        elif p.kind == "mosaic":
+            fj = p.source.parent / "processing" / "finish.json"
+            c = json.loads(fj.read_text()).get("companions") if fj.exists() else None
+        else:
+            c = before.get(key, {}).get("companions")
         if p.kind == "mosaic":
             mf.note_finish(p.source.parent, selenographic=d, companions=c)
         else:
-            dwarf[p.journal or f"file:{p.source.name}"] = {"image": p.source.name, **d,
-                                                           **({"companions": c} if c else {})}
-    (out / "selenographic.json").write_text(json.dumps(
+            dwarf[key] = {"image": p.source.name, **d, **({"companions": c} if c else {})}
+    sj.write_text(json.dumps(
         {"made": dt.datetime.now(HOME_TZ).strftime("%Y-%m-%d %H:%M"), "images": dwarf}, indent=1) + "\n")
     print(f"Coordinates: {sum(p.kind == 'mosaic' for p in pieces)} runs' finish.json, "
           f"{len(dwarf)} DWARF images in {out / 'selenographic.json'}")
@@ -1037,8 +1047,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("data", type=Path)
     ap.add_argument("--radius", type=int, default=1600, help="the Moon's radius on the composite, pixels")
-    ap.add_argument("--no-companions", action="store_true", help="don't make the maptool render and elevation images")
-    ap.add_argument("--redo-companions", action="store_true", help="make every image's companions again")
+    ap.add_argument("--companions", action="store_true", help="make the maptool render and elevation images")
+    ap.add_argument("--redo-companions", action="store_true", help="make every image's companions again (implies --companions)")
     args = ap.parse_args()
     data = args.data.expanduser().resolve()
     R = args.radius
@@ -1074,7 +1084,7 @@ def main() -> None:
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"
     out.mkdir(exist_ok=True)
-    write_selenographic(ok, data, out, not args.no_companions, args.redo_companions)
+    write_selenographic(ok, data, out, args.companions or args.redo_companions, args.redo_companions)
     for lighting, waxing in (("waxing", True), ("waning", False)):
         group = [p for p in ok if p is not base and p.blend and p.face.waxing == waxing]
         if not group:
