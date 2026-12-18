@@ -45,6 +45,25 @@ Writes, in <data folder>/Composite/, for each lighting:
   Moon composite <lighting>.json  the pieces: where each lies (outlines in
                                   the JPEG's pixels), its night and camera
   Moon composite <lighting> outlines.png   the outlines drawn, to look at
+
+and each image's coordinates (selenographic: where its disc lies, which way
+lunar north points, the sub-Earth and sub-solar points): a mosaic's in its
+run's processing/finish.json, the DWARF images' in Composite/selenographic.json.
+
+With config/maptool.local.toml (see config/maptool.example.toml), each
+image whose coordinates are written also gets two companions from
+`maptool moon`, in its own pixel grid and lit by its own Sun:
+
+  <stem> render.jpg     grey, cast shadows, times the surface's albedo
+  <stem> elevation.jpg  the same lighting over bare terrain, coloured by height
+  <stem> moon.json      maptool's notes: the geometry, the colours' heights, credit
+
+beside the image (a pieces.json image from outside the data folder: in
+Composite/), listed under "companions" beside its "selenographic"; paths are
+relative to the run folder in finish.json, to Composite/ in
+selenographic.json. They are made again only when the coordinates change.
+Without maptool, or when a render fails, the composite is made anyway and
+the image has no "companions". --no-companions skips them.
 """
 
 from __future__ import annotations
@@ -53,8 +72,12 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import re
+import subprocess
 import sys
+import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -209,6 +232,7 @@ class Piece:
     weight: np.ndarray | None = None
     notes: list[str] = field(default_factory=list)
     blend: bool = True  # in the composite (else only measured, for its coordinates)
+    size: tuple[int, int] | None = None  # the image's width and height, pixels
 
 
 def local_time(s: str) -> dt.datetime:
@@ -319,6 +343,7 @@ def load(p: Piece) -> None:
     # 16-bit images, gains and exposures alike.
     p.lum = lum / max(float(np.percentile(lum[covered & (lum > 0)], 99.5)), 1e-9)
     p.covered = covered
+    p.size = (lum.shape[1], lum.shape[0])
 
 
 def uncovered_zeros(lum):
@@ -920,17 +945,84 @@ def selenographic(p: Piece) -> dict:
     return d
 
 
-def write_selenographic(pieces: list[Piece], out: Path) -> None:
+MAPTOOL_CONFIG = mf.REPO / "config" / "maptool.local.toml"
+MAPTOOL_TIMEOUT = 1200  # seconds; a 7000 px mosaic takes about 90
+# The geometry maptool renders from; a companion is made again when any differs.
+GEO_KEYS = ("cx", "cy", "r", "north_deg", "sub_earth_lat", "sub_earth_lon", "sub_solar_lat", "sub_solar_lon")
+
+
+def maptool() -> tuple[str, str] | None:
+    """The maptool executable and its data folder from config/maptool.local.toml,
+    or None (with a warning) when they aren't set up."""
+    if not MAPTOOL_CONFIG.exists():
+        print(f"Companions: skipped (no {MAPTOOL_CONFIG.relative_to(mf.REPO)}; see config/maptool.example.toml)")
+        return None
+    try:
+        c = tomllib.loads(MAPTOOL_CONFIG.read_text())
+        exe, data = Path(c["executable"]).expanduser(), Path(c["data_dir"]).expanduser()
+    except (tomllib.TOMLDecodeError, KeyError, TypeError) as e:
+        print(f"Companions: skipped ({MAPTOOL_CONFIG.name}: {e!r})")
+        return None
+    if not os.access(exe, os.X_OK) or not data.is_dir():
+        print(f"Companions: skipped (maptool or its data folder missing: {exe}, {data})")
+        return None
+    return str(exe), str(data)
+
+
+def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] | None) -> dict | None:
+    """The image's render and elevation companions, made by maptool unless
+    the ones there already have this geometry; their paths, or None. A
+    missing maptool or a failed render warns and gives None."""
+    folder = p.source.parent if p.source.resolve().is_relative_to(data) else out
+    stem = p.source.stem
+    files = {"render": folder / f"{stem} render.jpg", "elevation": folder / f"{stem} elevation.jpg",
+             "info": folder / f"{stem} moon.json"}
+    try:
+        old = json.loads(files["info"].read_text())
+        current = (all(f.exists() for f in files.values()) and list(old.get("size", [])) == list(p.size)
+                   and all(abs(float(old["geometry"][k]) - float(d[k])) < 1e-6 for k in GEO_KEYS)
+                   and bool(old["geometry"].get("mirrored")) == bool(d.get("mirrored")))
+    except (OSError, ValueError, KeyError, TypeError):
+        current = False
+    if not current:
+        if not tool or not p.size:
+            return None
+        exe, cache = tool
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(d, f)
+        try:
+            r = subprocess.run([exe, "moon", "--geo", f.name, "--size", f"{p.size[0]}x{p.size[1]}",
+                                "--out-dir", str(folder), "--stem", stem, "--cache-dir", cache, "--quiet"],
+                               capture_output=True, text=True, timeout=MAPTOOL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"{p.id}: companions not made ({e})")
+            return None
+        finally:
+            os.unlink(f.name)
+        if r.returncode != 0 or not all(f.exists() for f in files.values()):
+            tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or [f"exit {r.returncode}"]
+            print(f"{p.id}: companions not made (maptool: {tail[0]})")
+            return None
+        print(f"{p.id}: companions made in {folder.name}/")
+    base = p.source.parent if p.kind == "mosaic" else out
+    return {k: os.path.relpath(v, base) for k, v in files.items()}
+
+
+def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_companions: bool = True) -> None:
     """Each mosaic's in its run's processing/finish.json; the DWARF
     images' in Composite/selenographic.json, by journal key (else file
-    name), in the pixels of the image named."""
+    name), in the pixels of the image named. Each with its companions,
+    when they could be made."""
+    tool = maptool() if with_companions else None
     dwarf = {}
     for p in pieces:
         d = selenographic(p)
+        c = companions(p, d, data, out, tool) if with_companions else None
         if p.kind == "mosaic":
-            mf.note_finish(p.source.parent, selenographic=d)
+            mf.note_finish(p.source.parent, selenographic=d, companions=c)
         else:
-            dwarf[p.journal or f"file:{p.source.name}"] = {"image": p.source.name, **d}
+            dwarf[p.journal or f"file:{p.source.name}"] = {"image": p.source.name, **d,
+                                                           **({"companions": c} if c else {})}
     (out / "selenographic.json").write_text(json.dumps(
         {"made": dt.datetime.now(HOME_TZ).strftime("%Y-%m-%d %H:%M"), "images": dwarf}, indent=1) + "\n")
     print(f"Coordinates: {sum(p.kind == 'mosaic' for p in pieces)} runs' finish.json, "
@@ -941,6 +1033,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("data", type=Path)
     ap.add_argument("--radius", type=int, default=1600, help="the Moon's radius on the composite, pixels")
+    ap.add_argument("--no-companions", action="store_true", help="don't make the maptool render and elevation images")
     args = ap.parse_args()
     data = args.data.expanduser().resolve()
     R = args.radius
@@ -976,7 +1069,7 @@ def main() -> None:
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"
     out.mkdir(exist_ok=True)
-    write_selenographic(ok, out)
+    write_selenographic(ok, data, out, not args.no_companions)
     for lighting, waxing in (("waxing", True), ("waning", False)):
         group = [p for p in ok if p is not base and p.blend and p.face.waxing == waxing]
         if not group:

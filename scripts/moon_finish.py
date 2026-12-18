@@ -292,10 +292,11 @@ JPEG_QUALITY = 95
 
 def note_finish(folder: Path, **kw) -> None:
     """processing/finish.json: what the finishing steps did to the image,
-    for the report."""
+    for the report. A value of None removes its key."""
     p = folder / "processing" / "finish.json"
     d = json.loads(p.read_text()) if p.exists() else {}
     d.update(kw)
+    d = {k: v for k, v in d.items() if v is not None}
     p.parent.mkdir(exist_ok=True)
     p.write_text(json.dumps(d, indent=1) + "\n")
 
