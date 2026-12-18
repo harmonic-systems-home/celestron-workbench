@@ -8,7 +8,7 @@ use cwb_mount_core::{
     MoveRequest, SafetyConfig, Stage,
 };
 use cwb_mount_sim::{
-    SimFaults,
+    ACCEL_DEG_S2, SimFaults,
     harness::{Op, Scenario, Trace, run},
 };
 
@@ -406,10 +406,28 @@ fn overspeed_stops_and_latches() {
     assert_eq!(only_fault(&trace), FaultKind::Overspeed);
     assert_stopped_and_latched(&trace);
     assert!(trace.is_still_at_end());
-    // Caught within a third of a second, before the runaway axis has gone
-    // further than the 0.5° the command would have moved in total.
-    assert!(trace.first_fault_ns().unwrap() <= 850 * MS);
-    assert!(trace.travel_after(0)[0] < 0.5);
+    // Caught as soon as the averaged rate can pass the trip speed. The move
+    // leaves at 560 ms and is acknowledged 20 ms later; the axis ramps at the
+    // mount's real rate, and the observed rate lags by half the smoothing
+    // window; 50 ms to spare.
+    let c = SafetyConfig::default();
+    let trip = 0.5 * (1.0 + c.overspeed_fraction) + c.motion_deg_s;
+    let ramp_ms = 1_000.0 * trip / ACCEL_DEG_S2;
+    let budget = 580.0 + ramp_ms + c.smoothing_ms as f64 / 2.0 + 50.0;
+    let caught = trace.first_fault_ns().unwrap() as f64 / MS as f64;
+    assert!(
+        caught <= budget,
+        "caught at {caught:.0} ms, budget {budget:.0} ms"
+    );
+    // Coast included, the runaway axis goes no further past the 0.5° the
+    // command would have moved than the supervisor's travel tolerance. (At
+    // the real ramp it goes 0.62°; 0.5° alone held only at the 5 °/s² the
+    // simulator used before 2026-11-20.)
+    let travel = trace.travel_after(0)[0];
+    assert!(
+        travel < 0.5 + c.travel_tolerance_deg,
+        "travelled {travel:.3}°, caught at {caught:.0} ms"
+    );
 }
 
 #[test]

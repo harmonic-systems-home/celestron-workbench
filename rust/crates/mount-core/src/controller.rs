@@ -1298,10 +1298,19 @@ impl Controller {
             .all(|a| self.smoothed(*a).is_some_and(|r| r.abs() < limit))
     }
 
+    /// The altitude, or where a moving altitude axis would come to rest if
+    /// stopped now (its coast, see `brake_deg_s2`), is inside the envelope.
     fn in_envelope(&self) -> bool {
+        let c = &self.config;
+        let rate = self.smoothed(Axis::Altitude).unwrap_or(0.0);
+        let lag_s = c.smoothing_ms as f64 / 1_000.0;
+        let coast = rate * (rate.abs() / (2.0 * c.brake_deg_s2) + lag_s);
         self.window.back().is_some_and(|o| {
-            o.altitude_deg >= self.config.min_altitude_deg
-                && o.altitude_deg <= self.config.max_altitude_deg
+            let rest = o.altitude_deg + coast;
+            o.altitude_deg >= c.min_altitude_deg
+                && o.altitude_deg <= c.max_altitude_deg
+                && rest >= c.min_altitude_deg
+                && rest <= c.max_altitude_deg
         })
     }
 }

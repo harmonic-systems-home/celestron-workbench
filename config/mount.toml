@@ -52,6 +52,9 @@ still_deg_s = 0.05
 overspeed_fraction = 0.5
 min_altitude_deg = 5.0
 max_altitude_deg = 85.0
+# How fast the mount slows after a stop (2026-11-20 trace); a moving altitude
+# axis is stopped early, allowing for its coast to the envelope's edge.
+brake_deg_s2 = 2.7
 stop_resend_ms = 250
 verify_travel_deg = 1.0
 min_observed_fraction = 0.5

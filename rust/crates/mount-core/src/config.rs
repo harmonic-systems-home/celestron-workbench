@@ -34,8 +34,18 @@ pub struct SafetyConfig {
     /// Overspeed: observed rate above commanded × (1 + this) + `motion_deg_s`.
     pub overspeed_fraction: f64,
     /// Altitude envelope (from the IMU); motion outside it is a limit breach.
+    /// A moving altitude axis is stopped once the place it would stop (its
+    /// coast at `brake_deg_s2`, see below) leaves the envelope. One caught
+    /// while still speeding up can end a few hundredths of a degree past it.
     pub min_altitude_deg: f64,
     pub max_altitude_deg: f64,
+    /// How fast the mount slows after a stop. The real mount ramps at about
+    /// 2.7 °/s² (2026-11-20 trace: a 1.9 °/s move coasted 0.6° after its
+    /// stop). A moving axis at rate v coasts about v²/(2 · this), plus
+    /// v × `smoothing_ms`: half of that for the lag in the averaged rate, the
+    /// rest for the time the stop takes to reach the motors.
+    #[serde(default = "real_brake")]
+    pub brake_deg_s2: f64,
     /// While motion continues after a fault, stop is re-sent this often.
     pub stop_resend_ms: u64,
     /// Accumulated travel check: once the net commanded travel on an axis
@@ -99,6 +109,10 @@ fn full_turn() -> f64 {
     360.0
 }
 
+fn real_brake() -> f64 {
+    2.7
+}
+
 impl Default for SafetyConfig {
     /// Conservative indoor values: at most 1 °/s for 2 s (2° per command),
     /// and at most 1° commanded on an axis before the IMU must confirm it.
@@ -118,6 +132,7 @@ impl Default for SafetyConfig {
             overspeed_fraction: 0.5,
             min_altitude_deg: 5.0,
             max_altitude_deg: 85.0,
+            brake_deg_s2: real_brake(),
             stop_resend_ms: 250,
             verify_travel_deg: 1.0,
             min_observed_fraction: 0.5,
@@ -154,6 +169,7 @@ impl SafetyConfig {
             ("approach_margin_deg", self.approach_margin_deg),
             ("goto_tolerance_deg", self.goto_tolerance_deg),
             ("max_excursion_deg", self.max_excursion_deg),
+            ("brake_deg_s2", self.brake_deg_s2),
         ];
         for (name, v) in positive {
             if !(v.is_finite() && v > 0.0) {

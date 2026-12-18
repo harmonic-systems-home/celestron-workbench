@@ -117,6 +117,11 @@ struct Watch {
     last: Option<u32>,
 }
 
+/// How fast the simulated axes change rate, °/s²: the real mount ramps at
+/// about 2.7 (2026-11-20 trace: a 1.9 °/s move coasted on 0.7 s and 0.6°
+/// after the stop).
+pub const ACCEL_DEG_S2: f64 = 2.7;
+
 pub struct SimMount {
     faults: SimFaults,
     axes: [SimAxis; 2],
@@ -148,9 +153,7 @@ impl SimMount {
             sends: VecDeque::new(),
             arriving: Vec::new(),
             watch: None,
-            // The real mount ramps rates at about 2.7°/s² (2026-11-20 trace:
-            // a 1.9°/s move coasted on 0.7 s and 0.6° after the stop).
-            accel_deg_s2: 2.7,
+            accel_deg_s2: ACCEL_DEG_S2,
             start_altitude_deg,
             noise: seed.max(1),
             received: Vec::new(),
