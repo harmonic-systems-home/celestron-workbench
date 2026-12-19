@@ -24,6 +24,16 @@ use serde::Serialize;
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub stitcher: String,
+    /// How wide a point is spread (full width at half height), and the finest
+    /// detail clear of noise, from halves of each video's frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur_px: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur_arcsec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_detail_px: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_detail_arcsec: Option<f64>,
     pub pairs_matched: usize,
     pub pairs_agree: usize,
     pub tiles_placed_by_images: usize,

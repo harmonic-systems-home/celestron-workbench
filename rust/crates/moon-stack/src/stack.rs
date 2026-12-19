@@ -1,6 +1,7 @@
 //! The stack itself.
 
 use crate::align::{Correlator, Field, Grid, Registrar};
+use crate::detail::{Detail, compare};
 use crate::plane::{Plane, band, blur, colours, gradients, half_size};
 use crate::ser::Ser;
 use rayon::prelude::*;
@@ -39,6 +40,8 @@ pub struct Stacked {
     pub aligned: bool,
     /// Typical local shift (rms, full-size pixels) where there is texture.
     pub warp_rms: f32,
+    /// How well two halves of the frames agree, by size of detail.
+    pub detail: Detail,
 }
 
 /// Grid spacing and window, in half-size pixels.
@@ -243,24 +246,44 @@ fn average(
     };
     // Per pixel: the colours' sums, then the weight's.
     let cell = channels + 1;
-    let part = each.len().div_ceil(PARTS).max(1);
-    let sums: Vec<Vec<f32>> = each
-        .par_chunks(part)
-        .map(|frames| {
+    // Frames dealt out in turn, so even and odd parts are two halves alike.
+    let sums: Vec<Vec<f32>> = (0..PARTS)
+        .into_par_iter()
+        .map(|k| {
             let mut acc = vec![0.0f32; w * h * cell];
-            for p in frames {
+            for p in each.iter().skip(k).step_by(PARTS) {
                 add(&mut acc, ser, grid, p, channels);
             }
             acc
         })
         .collect();
-    let mut total = vec![0.0f32; w * h * cell];
-    for s in &sums {
+    let add_up = |total: &mut [f32], s: &[f32]| {
         total
             .par_chunks_mut(w * cell)
             .zip(s.par_chunks(w * cell))
             .for_each(|(t, s)| t.iter_mut().zip(s).for_each(|(t, s)| *t += s));
+    };
+    let mut halves = [vec![0.0f32; w * h * cell], vec![0.0f32; w * h * cell]];
+    for (k, s) in sums.iter().enumerate() {
+        add_up(&mut halves[k % 2], s);
     }
+    drop(sums);
+    // Green where there are colours: the sensor sees it best.
+    let green = channels / 2;
+    let [a, b] = halves.each_ref().map(|s| Plane {
+        w,
+        h,
+        v: s.par_chunks(cell)
+            .map(|t| t[green] / t[channels].max(1e-9))
+            .collect(),
+    });
+    let detail = if aligned {
+        compare(&a, &b)
+    } else {
+        Detail::default()
+    };
+    let [mut total, other] = halves;
+    add_up(&mut total, &other);
     let scale = 65535.0 / ser.full_scale;
     let mut pixels = vec![0u16; w * h * channels];
     pixels
@@ -283,6 +306,7 @@ fn average(
         rejected,
         aligned,
         warp_rms,
+        detail,
     }
 }
 

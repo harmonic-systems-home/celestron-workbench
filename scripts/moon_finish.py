@@ -873,6 +873,9 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             if "overlap_off_median_px" in stitch:
                 pl.append(("Overlaps", f"{stitch['overlap_off_median_px']:.2f} px apart (95% within {stitch['overlap_off_p95_px']:.1f}); "
                            f"{stitch['seam_off_median_px']:.2f} px ({stitch['seam_off_p95_px']:.1f}) once shared between tiles"))
+            if stitch.get("blur_arcsec"):
+                pl.append(("Sharpness", f"a point spreads to {stitch['blur_arcsec']:.1f}″ ({stitch['blur_px']:.1f} px); "
+                           f"detail clear of noise to {stitch['clear_detail_arcsec']:.1f}″"))
             if stitch.get("colour_gains"):
                 pl.append(("Colour balance", "red ×{:.2f} · green ×{:.2f} · blue ×{:.2f}".format(*stitch["colour_gains"])))
             if stitch.get("orientation"):

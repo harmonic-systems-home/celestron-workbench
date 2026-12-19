@@ -231,7 +231,7 @@ def pss_stack(pss: str, ser: Path, out: Path, share: float = 0.25) -> bool:
 
 def rust_stack(ser: Path, out: Path, share: float = 0.25) -> bool:
     """This project's own stacker: the frame's full size, no border."""
-    r = subprocess.run([RUST_STACKER, ser, out, "--share", f"{share:.4f}"], capture_output=True, text=True)
+    r = subprocess.run([RUST_STACKER, ser, out, "--share", f"{share:.4f}", "--detail", out.with_suffix(".json")], capture_output=True, text=True)
     if r.returncode:
         print(f"\n  {ser.name}: {r.stderr.strip()}")
         out.unlink(missing_ok=True)

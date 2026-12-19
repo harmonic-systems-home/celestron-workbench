@@ -17,6 +17,9 @@ struct Args {
     /// Choose the sharpest frames once for the whole picture.
     #[arg(long)]
     no_local_choice: bool,
+    /// Writes how well two halves of the frames agree here, as JSON.
+    #[arg(long)]
+    detail: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -32,6 +35,9 @@ fn main() -> Result<()> {
         },
     );
     tiff_out::write(&a.out, &s)?;
+    if let Some(p) = &a.detail {
+        std::fs::write(p, serde_json::to_string(&s.detail)? + "\n")?;
+    }
     println!(
         "{} of {} frames{}{}; local shifts {:.2} px rms",
         s.used,

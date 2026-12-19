@@ -13,6 +13,7 @@
 //!    blending smoothly from point to point.
 
 pub mod align;
+pub mod detail;
 pub mod plane;
 pub mod ser;
 pub mod stack;

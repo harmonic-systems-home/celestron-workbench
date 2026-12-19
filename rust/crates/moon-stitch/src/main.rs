@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use cwb_moon_stack::detail::Detail;
 use cwb_moon_stitch::{
     Report, blend, finish,
     place::{self, Placed},
@@ -8,7 +9,11 @@ use cwb_moon_stitch::{
     tile::{Tile, tint_grey},
 };
 use rayon::prelude::*;
-use std::{fmt::Write as _, path::PathBuf, time::Instant};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 /// Joins a session's stacked tiles into one 16-bit TIFF.
 #[derive(Parser)]
@@ -49,6 +54,14 @@ fn main() -> Result<()> {
     tint_grey(&mut tiles);
     let placed = place::place(&tiles, &log, !a.rigid);
     let mut report = describe(&plan, &log, &placed);
+    if let Some(d) = detail(&log, &a.stacked, &placed) {
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        let scale = plan.calibration.arcsec_per_pixel;
+        report.blur_px = d.blur_px().map(round);
+        report.blur_arcsec = d.blur_px().map(|v| round(v * scale));
+        report.clear_detail_px = d.clear_px().map(round);
+        report.clear_detail_arcsec = d.clear_px().map(|v| round(v * scale));
+    }
 
     let top = place::full_moon(&tiles.par_iter().map(|t| t.grey(4)).collect::<Vec<_>>());
     let all_sky = placed.sky.iter().all(|&s| s);
@@ -81,6 +94,18 @@ fn main() -> Result<()> {
     }
     print(&report, tiles.len(), started);
     Ok(())
+}
+
+/// How fine the mosaic's detail is, from what the stacker wrote beside each
+/// tile; None unless every tile in the mosaic has it.
+fn detail(log: &[Captured], stacked: &Path, p: &Placed) -> Option<Detail> {
+    let mut sum = Detail::default();
+    for (t, _) in log.iter().zip(&p.sky).filter(|(_, sky)| !**sky) {
+        let name = Path::new(&t.file).with_extension("json");
+        let text = std::fs::read_to_string(stacked.join(name.file_name()?)).ok()?;
+        sum.add(&serde_json::from_str(&text).ok()?);
+    }
+    Some(sum)
 }
 
 /// Tiles matched to nothing whose Moon the matched ones show already: the
@@ -212,6 +237,11 @@ fn placement(plan: &Plan, log: &[Captured], p: &Placed) -> String {
 }
 
 fn print(r: &Report, n: usize, started: Instant) {
+    if let (Some(px), Some(sec), Some(clear)) = (r.blur_px, r.blur_arcsec, r.clear_detail_arcsec) {
+        println!(
+            "  Sharpness: a point spreads to {sec:.1}″ ({px:.1} px); detail clear of noise to {clear:.1}″."
+        );
+    }
     let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
     println!(
         "  {} pairs matched; {} agree; {} of {n} tiles placed by them.",
