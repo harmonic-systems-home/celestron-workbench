@@ -311,6 +311,31 @@ def note_finish(folder: Path, **kw) -> None:
     p.write_text(json.dumps(d, indent=1) + "\n")
 
 
+def trim_glow(rgb):
+    """The sky past the limb made black, in place: the stitch keeps a band of
+    each tile's real sky round the Moon, and where the Moon's glow in it is
+    brighter than the sky's level the band showed, ending in a hard edge
+    (2026-12-18_23-25: 1 to 2% of the Moon's brightness, 40 px wide). The limb's own
+    soft edge stays: full to 4 px past the fitted limb (at a 1640 px radius),
+    none from 12 px. Nothing is done, and it says so, when there is no limb
+    to fit or when Moon lies past it, which means a tile is misplaced.
+    Returns what was done."""
+    import numpy as np
+
+    lum = rgb.mean(axis=-1)
+    circle = limb_circle(lum, np.ones(lum.shape, bool))
+    if circle is None:
+        return {"why_not": "no limb found"}
+    cx, cy, r = circle
+    ys, xs = np.ogrid[:lum.shape[0], :lum.shape[1]]
+    past = (np.hypot(xs - cx, ys - cy) - r) * 1640 / r
+    stray = (past > 12) & (lum > 0.04 * np.percentile(lum, 99.5))
+    if stray.sum() > 50:
+        return {"why_not": f"{int(stray.sum())} px of Moon past the fitted limb"}
+    rgb *= np.clip((12 - past) / 8, 0, 1)[..., None]
+    return {"radius_px": round(r), "full_to_px": 4, "none_from_px": 12}
+
+
 def flatten_tiff(src: Path) -> None:
     """The mosaic TIFF without its alpha, on a black sky: the sky's level
     (the darkest tenth of the covered pixels, the band of real sky the stitch
@@ -351,7 +376,12 @@ def flatten_tiff(src: Path) -> None:
             sky = np.median(rgb[dark], axis=0)
         else:
             sky = np.zeros(rgb.shape[-1])
-        out = ((rgb - sky) * alpha).round().clip(0, top).astype(kind)
+        flat = ((rgb - sky) * alpha).clip(0, top)
+        glow = trim_glow(flat)
+        if "why_not" in glow:
+            print(f"{src.parent.name}: glow past the limb left as it was ({glow['why_not']}).")
+        note_finish(src.parent, limb_glow=glow)
+        out = flat.round().astype(kind)
         # What the tiles covered, kept beside it: on the black sky an
         # uncovered area and the sky are both 0, and the composite needs to
         # tell the limb from the edge of the coverage.

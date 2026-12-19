@@ -442,7 +442,8 @@ def place_by_images(stacked: list[tuple[dict, Path]], step: int = 4) -> tuple[di
             + f" (limit {limit:.0f} px).")
     REPORT.update(
         pairs_matched=links_found, pairs_agree=len(used), tiles_placed_by_images=placed,
-        sky_tiles=sorted(tiles[q]["id"] for q in sky), far_from_log=far)
+        sky_tiles=sorted(tiles[q]["id"] for q in sky), far_from_log=far,
+        unmatched=sorted(set(far) | {t["id"] for q, t in enumerate(tiles) if q not in idx and q not in sky}))
     return out, len(used)
 
 
@@ -891,6 +892,38 @@ def mask_sky(paths: list[Path], out_dir: Path) -> list[Path]:
     return outs
 
 
+def drop_covered_unmatched(stacked: list[tuple[dict, Path]], unmatched: set[int],
+                           least: float = 0.97) -> tuple[list[tuple[dict, Path]], list[int]]:
+    """Leaves out each tile placed from the log alone whose Moon the matched
+    tiles already cover. The log can be 100 px off there, and such a tile
+    shows as a piece of Moon past the limb (2026-12-18_23-25: tile 12, a
+    sliver of terminator and north limb). One that shows Moon no matched
+    tile has is kept. Takes the masked tiles; returns the rest and the ids
+    left out."""
+    step = 8
+    seen = {}
+    for t, p in stacked:
+        a = tifffile.imread(p)[::step, ::step]
+        ys, xs = np.nonzero(a[..., -1])
+        h, w = a.shape[:2]
+        seen[t["id"]] = (t["center"][0] + (xs - w / 2) * step, t["center"][1] + (ys - h / 2) * step, w * step, h * step)
+    good = [t for t, _ in stacked if t["id"] not in unmatched]
+    out = []
+    for t, _ in stacked:
+        if t["id"] not in unmatched:
+            continue
+        x, y, _, _ = seen[t["id"]]
+        covered = np.zeros(len(x), bool)
+        for g in good:
+            _, _, w, h = seen[g["id"]]
+            covered |= (np.abs(x - g["center"][0]) < w / 2) & (np.abs(y - g["center"][1]) < h / 2)
+        if len(x) == 0 or covered.mean() >= least:
+            out.append(t["id"])
+        else:
+            print(f"  Tile {t['id']} is placed from the log alone, and kept: {1 - covered.mean():.0%} of its Moon is in no other tile.")
+    return [(t, p) for t, p in stacked if t["id"] not in out], out
+
+
 def drop_far_matches(pto: Path, out: Path, scale: float, limit: float) -> None:
     """Copies the project without control points that disagree with the
     images' seeded positions by more than `limit` pixels."""
@@ -1026,6 +1059,11 @@ def main() -> None:
     if sky and len(sky) < len(stacked):
         stacked = [(t, p) for t, p in stacked if t["id"] not in sky]
         print(f"  {len(sky)} tiles of sky alone left out of the mosaic.")
+    by_picture = {t["id"] for t, _ in stacked if "roll" in t}
+    stacked, left = drop_covered_unmatched(stacked, set(REPORT.get("unmatched", [])) - by_picture)
+    if left:
+        print(f"  Left out, matched to no neighbour and covered by others: tiles {', '.join(map(str, left))}.")
+    REPORT.update(covered_left_out=left)
     print("Stitching with Hugin (positions from the session log).")
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     try:
