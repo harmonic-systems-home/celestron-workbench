@@ -34,6 +34,7 @@ cargo test
 - **Mount safety suite** (`crates/mount-sim/tests/safety.rs`): every injected fault stops the simulated mount or latches with a cut-power alert, plus a randomized search over 1,000 fault combinations (ADR 0005). Run it alone with `cargo test -p cwb-mount-sim`.
 - **Moon stacker** (`crates/moon-stack/tests/seeing.rs`): a made-up cratered tile seen through moving, distorting, unevenly sharp air comes back close to the truth, closer with local alignment than without, in its own colours, the same every time; a tile of sky is averaged as it is (ADR 0023).
 - **Moon stitcher** (`crates/moon-stitch/tests/mosaic.rs`): a made-up Moon cut into twelve tiles, each aimed a little wrong, turned, distorted and of its own brightness, goes back together without holes, closer to the truth with the distortion shared out than with rigid tiles (ADR 0024).
+- **Moon finisher** (`crates/moon-finish/tests/half_moon.rs`): a made-up half Moon is turned until its bright limb points where it should, its sky made black and its JPEG sharpened no further than its noise allows; a near-full one is left as it is (ADR 0025).
 - **Celestron discovery** (`crates/celestron-discovery/tests/`): every sendable command is a documented read-only query (no motion, setters, location or time), replies decode as the protocol document's examples, and discovery against the simulated hand controller passes when healthy and fails or warns on a missing motor, silence, tracking on, another model or a moving mount (ADR 0010).
 - **Hand controller time and location** (`crates/celestron-setup/tests/`): set time and set location bytes match the documented layout, local time and daylight saving come from the time zone, coordinates round to whole arcseconds, read-back confirms or reports a drifting clock, a forgotten setting or silence, anti-backlash bytes follow libnexstar and every set is read back, only time, location and anti-backlash commands can be sent, and coordinates never appear in `Debug` or error text (ADR 0011).
 - **Session sites** (`crates/storage/tests/ingest.rs`, shared examples): a site is stored once, an inconsistent one is refused, it survives export and import, the session list shows the latest environment, and `Debug` hides coordinates (ADR 0012).
@@ -219,6 +220,7 @@ The camera is driven through ZWO's ASICamera2 library, loaded at run time. ASISt
 ```sh
 scripts/moon-process.sh <session folder>          # stack, stitch, finish: <session>/Moon_<session>.tif, .jpg, report.pdf
 scripts/moon-process.sh <session folder> --stitcher hugin  # Hugin instead of our own stitcher (ADR 0024)
+scripts/moon-process.sh <session folder> --finisher python  # moon_finish.py's own turn, black sky and JPEG (ADR 0025)
 scripts/moon-process.sh <session folder> --quick  # a simple stack, to see it soon
 scripts/moon-process-test.sh [--pss]              # on a synthetic session, scored against its truth
 ```

@@ -3,11 +3,14 @@
 # (ADR 0019, step 6; ADRs 0023 and 0024): the Rust stacker per tile, then the
 # Rust stitcher. Run on the desktop Mac.
 #   scripts/moon-process.sh <session folder> [--stacker rust|pss|quick] [--stitcher rust|hugin]
+#                           [--finisher rust|python]
 #                           [--reference IMAGE] [--pss PATH] [--hugin DIR]
 #     --stacker     rust, this project's own (default; needs cargo); pss,
 #                   Planetary System Stacker; or quick, the script's simple
 #                   one (also --quick)
 #     --stitcher    rust, this project's own (default), or hugin
+#     --finisher    rust, this project's own (default), or python,
+#                   moon_finish.py's own steps
 #     --reference   place tiles by another picture of the Moon (uses hugin)
 #     --pss PATH    PlanetarySystemStacker (default ~/venvs/pss/bin/…, or $PSS)
 #     --hugin DIR   Hugin's command-line tools (default
@@ -28,6 +31,11 @@ case " $* " in
   *" --stitcher hugin "* | *" --stitcher=hugin "* | *" --reference "* | *" --reference="*) ;;
   *)
     (cd "$here/../rust" && cargo build --release --locked --quiet -p cwb-moon-stitch) ;;
+esac
+case " $* " in
+  *" --finisher python "* | *" --finisher=python "*) ;;
+  *)
+    (cd "$here/../rust" && cargo build --release --locked --quiet -p cwb-moon-finish) ;;
 esac
 # A native Python (uv may otherwise pick an Intel one under Rosetta).
 arch="$(uname -m | sed 's/arm64/aarch64/')"

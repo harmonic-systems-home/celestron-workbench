@@ -33,6 +33,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -576,6 +577,34 @@ def turn_to_zenith(src: Path, run: dict) -> None:
           f"to put the zenith up ({how}).")
 
 
+RUST_FINISHER = REPO / "rust" / "target" / "release" / "cwb-moon-finish"
+
+
+def rust_finish(src: Path, run: dict) -> None:
+    """A fresh stitch turned, put on a black sky and made into a JPEG by this
+    project's own finisher (rust/crates/moon-finish, ADR 0025). It is told
+    where the bright limb should point; a TIFF without alpha is finished
+    already, and left to the steps here."""
+    import tifffile
+
+    with tifffile.TiffFile(src) as t:
+        if not t.pages[0].extrasamples:
+            return
+    work = src.parent / "processing"
+    work.mkdir(exist_ok=True)
+    cmd = [RUST_FINISHER, src, "--record", work / "finish.json", "--coverage", work / "coverage.png"]
+    sky = None
+    if run.get("first_tile") and not run.get("simulated"):
+        mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
+        sky = bright_limb(mid)
+    if sky:
+        cmd += ["--bright-limb", f"{sky['clockwise_from_up']:.3f}", "--phase-angle", f"{sky['phase_angle']:.3f}"]
+    subprocess.run([str(c) for c in cmd], check=True)
+    if sky:
+        turn = json.loads((work / "finish.json").read_text())["zenith_turn"]
+        note_finish(src.parent, zenith_turn={**turn, "at": local(mid, "%Y-%m-%d %H:%M:%S")})
+
+
 SHARPEN_SIGMA = 1.5
 SHARPEN_NOISE = 0.008  # of the Moon's typical brightness: 2026-12-17's comparison
 SHARPEN_MAX = 8.0
@@ -619,7 +648,7 @@ def sharpen(lum):
                  "noise_after_pct": round(100 * flat_noise(out, lit) / level, 2)}
 
 
-def make_jpeg(folder: Path, run: dict | None = None) -> Path | None:
+def make_jpeg(folder: Path, run: dict | None = None, finisher: str = "python") -> Path | None:
     """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): greyscale,
     stretched by TONE_K, quality 95. No Orientation tag (2026-11-18: one
     made viewers turn it). The colour camera adds only noise in colour, so
@@ -632,6 +661,8 @@ def make_jpeg(folder: Path, run: dict | None = None) -> Path | None:
         src = pngs[-1]
     out = src.with_suffix(".jpg")
     if src.suffix == ".tif":
+        if finisher == "rust":
+            rust_finish(src, run or {})
         turn_to_zenith(src, run or {})
         flatten_tiff(src)
     fin_path = folder / "processing" / "finish.json"
@@ -1239,14 +1270,14 @@ def render_log(data: Path) -> None:
 # ---- main -------------------------------------------------------------------
 
 
-def finish(folder: Path, write_log: bool) -> None:
+def finish(folder: Path, write_log: bool, finisher: str = "python") -> None:
     folder = tidy(folder)
     run = read_run(folder)
     data = folder.parent
     entry, issues = (update_log(data, run, folder) if write_log else ({}, {}))
     if not run.get("sers"):
         return
-    jpeg = make_jpeg(folder, run)
+    jpeg = make_jpeg(folder, run, finisher)
     path = data / "Run log.json"
     equipment = json.loads(path.read_text()).get("equipment", {}) if path.exists() else {}
     if not write_log and path.exists():
@@ -1260,7 +1291,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="+", type=Path)
     ap.add_argument("--no-log", action="store_true", help="leave the run log alone")
+    ap.add_argument("--finisher", choices=["python", "rust"], default="python",
+                    help="who turns, flattens and sharpens a fresh stitch: this script (default), or cwb-moon-finish")
     args = ap.parse_args()
+    if args.finisher == "rust" and not os.access(RUST_FINISHER, os.X_OK):
+        sys.exit("The Rust finisher isn't built: cargo build --release -p cwb-moon-finish, in rust/.")
     datas = set()
     for p in args.paths:
         p = p.expanduser().resolve()
@@ -1271,7 +1306,7 @@ def main() -> None:
         for f in runs:
             # The run log is for runs named by their time (not a test's copy).
             log_it = not args.no_log and bool(RUN.match(f.name))
-            finish(f, log_it)
+            finish(f, log_it, args.finisher)
             if log_it:
                 datas.add(f.parent)
     if not args.no_log:

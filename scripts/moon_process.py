@@ -997,7 +997,7 @@ def rust_stitch(raw: Path, work: Path, mosaic: Path, left_out: set[int]) -> None
     part.unlink()
 
 
-def finish_up(folder: Path, work: Path, mosaic: Path) -> None:
+def finish_up(folder: Path, work: Path, mosaic: Path, finisher: str) -> None:
     """Saves the report, then runs moon_finish.py on the session."""
     REPORT.setdefault("stitcher", "Hugin")
     REPORT["image"] = mosaic.name
@@ -1007,7 +1007,7 @@ def finish_up(folder: Path, work: Path, mosaic: Path) -> None:
         old.unlink()
     print(f"Wrote {mosaic}", flush=True)
     finish = Path(__file__).with_name("moon_finish.py")
-    subprocess.run([str(finish), str(folder)], check=False)
+    subprocess.run([str(finish), str(folder), "--finisher", finisher], check=False)
 
 
 # Main -------------------------------------------------------------------------
@@ -1020,6 +1020,8 @@ def main() -> None:
                     help="this project's own (default), Planetary System Stacker, or the script's quick one")
     ap.add_argument("--stitcher", choices=["rust", "hugin"],
                     help="this project's own (default), or Hugin, which --reference needs and so defaults to")
+    ap.add_argument("--finisher", choices=["rust", "python"], default="rust",
+                    help="this project's finisher (default), or moon_finish.py's own steps")
     ap.add_argument("--quick", action="store_true", help="the same as --stacker quick")
     ap.add_argument("--pss", default=os.environ.get("PSS", PSS_DEFAULT))
     ap.add_argument("--hugin", default=os.environ.get("HUGIN_TOOLS", HUGIN_DEFAULT))
@@ -1085,7 +1087,7 @@ def main() -> None:
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     if args.stitcher == "rust":
         rust_stitch(raw, work, mosaic, left_out)
-        finish_up(folder, work, mosaic)
+        finish_up(folder, work, mosaic, args.finisher)
         return
     match_channels([p for _, p in stacked])
     pad_to_frame([p for _, p in stacked], plan["frameHeight"], plan["frameWidth"])
@@ -1150,7 +1152,7 @@ def main() -> None:
         ids = ", ".join(str(i) for i in sorted(reset))
         print(f"  Placed from the log alone (no reliable match): tiles {ids}.")
     REPORT.update(placed_from_log_alone=sorted(reset or []), image=mosaic.name)
-    finish_up(folder, work, mosaic)
+    finish_up(folder, work, mosaic, args.finisher)
 
 
 if __name__ == "__main__":

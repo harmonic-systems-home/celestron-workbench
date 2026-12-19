@@ -28,3 +28,4 @@ Each ADR records one decision, why it was made, and what it costs. To change a d
 | [0022](0022-attended-moon-acquisition.md) | Attended Moon acquisition, camera-closed-loop | Proposed |
 | [0023](0023-moon-stacker.md) | Our own stacker for the Moon mosaics | Accepted |
 | [0024](0024-moon-stitcher.md) | Our own stitcher for the Moon mosaics | Accepted |
+| [0025](0025-moon-finisher.md) | Finishing the Moon mosaics in Rust | Accepted |

@@ -22,7 +22,7 @@ check() {
 }
 
 echo "== Quick stack, Hugin"
-"$root/scripts/moon-process.sh" "$work/session" --quick --stitcher hugin
+"$root/scripts/moon-process.sh" "$work/session" --quick --stitcher hugin --finisher python
 check
 
 again() {
@@ -35,8 +35,9 @@ again() {
 echo "== Rust stacker, Hugin"
 again --stitcher hugin
 
-echo "== Rust stacker and stitcher (the defaults)"
+echo "== Rust stacker, stitcher and finisher (the defaults)"
 again
+test -s "$work/session/Moon_session.jpg"
 
 if [ "${1:-}" = "--pss" ]; then
   echo "== Planetary System Stacker"
