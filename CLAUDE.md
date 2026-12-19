@@ -11,3 +11,12 @@ This repo is public. Follow [docs/privacy.md](docs/privacy.md):
 - Keep personal settings in git-ignored `*.local.*` / `Local.xcconfig` files, with a committed `*.example` template beside each.
 - Commit only synthetic or sanitized data under `fixtures/`.
 - Run `scripts/privacy-check.sh` before committing; the pre-commit hook needs `git config core.hooksPath .githooks`.
+
+## Roadmap
+
+The roadmap for Moon Mosaic work is `~/Library/Mobile Documents/com~apple~CloudDocs/Claude Roadmaps/moon-mosaic/tasks.toml` (schema and rules: `~/Library/Mobile Documents/com~apple~CloudDocs/Claude Roadmaps/README.md`);
+your tasks there have owner `main`. Update it when a task starts, finishes, slips
+or blocks; add a line to `worklog.jsonl` beside it when something finishes; then run
+`~/bin/rusty-gantt`. Name PRs as `cw #N`. Questions and approvals for Rick go
+in `[[hold]]` entries. The Stop hook `~/bin/roadmap-check --hook` lists drift and
+blocks a stop once per new finding: fix what it lists before finishing.
