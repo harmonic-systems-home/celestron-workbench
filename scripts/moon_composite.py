@@ -26,7 +26,9 @@ For each piece:
 2. The limb's circle gives its centre and size. Images turned zenith up are
    checked against the bright limb's direction (moon_finish.py); a near-full
    Moon, whose bright limb has no direction, is turned to match the others'
-   craters.
+   craters. With maptool set up (config/maptool.local.toml), each mosaic is
+   then set on maptool's picture of the same view, made from the Moon's
+   measured heights, which places it to about a pixel.
 3. It is reprojected onto one standard face: the mean libration, lunar north
    up, Mare Crisium to the right, the Moon's radius --radius pixels.
 4. Each place on the composite takes the piece whose Sun stood lowest
@@ -164,6 +166,7 @@ class Facing:
     lit_percent: float
     waxing: bool
     libration: tuple[float, float]  # longitude, latitude of the sub-Earth point
+    distance: float  # from the site to the Moon's centre, in Moon radii (about 220)
     sub_solar: tuple[float, float]  # longitude (east positive), latitude of the sub-solar point
     colongitude: float  # the Sun's selenographic colongitude
 
@@ -201,6 +204,7 @@ def facing(t: dt.datetime) -> Facing | None:
         lit_percent=50 * (1 + math.cos(math.radians(bl["phase_angle"]))),
         waxing=bool(((m.ra.deg - sun.ra.deg) % 360) < 180),
         libration=(math.degrees(math.atan2(obs[1], obs[0])), math.degrees(math.asin(obs[2]))),
+        distance=float(m.distance.km) / MOON_KM,
         sub_solar=(lon_sun, math.degrees(math.asin(np.clip(sol[2], -1, 1)))),
         colongitude=(90 - lon_sun) % 360)
 
@@ -210,6 +214,15 @@ def screen_basis(obs: np.ndarray):
     and lunar east (right) as seen from obs."""
     up = unit(np.array([0, 0, 1.0]) - obs[2] * obs)
     return np.cross(up, obs), up
+
+
+def nearness(toward, distance: float):
+    """How much larger a place on the Moon looks for being nearer to us than
+    the limb, against a view from far away (toward: 1 at the disc's centre, 0
+    at 90° from it). The Moon is only some 220 of its radii away, so places
+    halfway to the limb sit up to 0.23% of the radius further out than in an
+    orthographic view: 3.6 px in our mosaics."""
+    return math.sqrt(distance * distance - 1) / (distance - toward)
 
 
 # ---- the pieces ---------------------------------------------------------------
@@ -409,7 +422,8 @@ def crater_rims(p: Piece) -> dict | None:
         return np.array([math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la)])
 
     def to_image(v):  # rows of Moon-frame vectors -> image pixels, as project() maps them
-        sx, sy = v @ right, v @ up
+        q = nearness(v @ obs, p.face.distance)
+        sx, sy = q * (v @ right), q * (v @ up)
         return np.stack([c[0] + rk * (sx * math.cos(phi) + sy * math.sin(phi)),
                          c[1] + rk * (sx * math.sin(phi) - sy * math.cos(phi))], axis=1)
 
@@ -474,6 +488,99 @@ def by_crater_rims(p: Piece) -> None:
                     f"craters' rims (spread {f['spread']:.2f}°)")
 
 
+def map_offset(p: Piece, tool: tuple[str, str]) -> dict | None:
+    """How far the piece's turn, size and centre are off, against maptool's
+    picture of the same view (the Moon's measured heights under the photo's
+    Sun): patches of that picture are found in the photo, and one turn, scale
+    and shift about the disc's centre is fitted to where they lie. None if
+    too few are found, or they don't agree. Unlike the rims, this allows for
+    the ground's height, which moves a place toward or away from the centre."""
+    import cv2
+
+    cx, cy, r = p.circle
+    k = min(1.0, 1600 / r)  # work with the Moon about 1600 px in radius
+    img = cv2.resize(p.lum.astype(np.float32), None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else p.lum.astype(np.float32)
+    h, w = img.shape
+    cov = cv2.resize(p.covered.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    g = {**selenographic(p), "cx": cx * k, "cy": cy * k, "r": r * k, "north_deg": (-p.north + 180) % 360 - 180}
+    with tempfile.TemporaryDirectory() as tmp:
+        geo = Path(tmp) / "geo.json"
+        geo.write_text(json.dumps(g))
+        try:
+            done = subprocess.run([tool[0], "moon", "--geo", str(geo), "--size", f"{w}x{h}", "--out-dir", tmp, "--stem", "map",
+                                   "--cache-dir", tool[1], "--quiet"], capture_output=True, text=True, timeout=MAPTOOL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        render = cv2.imread(str(Path(tmp) / "map render.jpg"), cv2.IMREAD_GRAYSCALE)
+        if done.returncode != 0 or render is None:
+            return None
+
+    def detail(a):
+        a = cv2.GaussianBlur(np.sqrt(np.clip(a.astype(np.float32), 0, None)), (0, 0), 1.5)
+        return a - cv2.GaussianBlur(a, (0, 0), 12)
+
+    img = img * (255 / max(float(np.percentile(img[cov], 99.5)), 1e-6))
+    a, b = detail(img), detail(render)
+    half, reach, found = 64, 16, []
+    phi = math.radians(p.north)
+    for y in range(half + reach, h - half - reach, 48):
+        for x in range(half + reach, w - half - reach, 48):
+            area = np.s_[y - half - reach:y + half + reach, x - half - reach:x + half + reach]
+            u, v = (x + 0.5 - cx * k) / (r * k), (y + 0.5 - cy * k) / (r * k)
+            if u * u + v * v > 0.93 or not cov[area].all():
+                continue
+            patch = b[y - half:y + half, x - half:x + half]
+            if (render[y - half:y + half, x - half:x + half] < 3).mean() > 0.5 or patch.std() < 0.15:
+                continue
+            c = cv2.matchTemplate(a[area], patch, cv2.TM_CCOEFF_NORMED)
+            _, best, _, (i, j) = cv2.minMaxLoc(c)
+            if best < 0.6 or not (0 < i < 2 * reach and 0 < j < 2 * reach):
+                continue
+
+            def vertex(lo, mid, hi):
+                d = lo - 2 * mid + hi
+                return 0.5 * (lo - hi) / d if d < 0 else 0.0
+
+            q = nearness(math.sqrt(1 - u * u - v * v), p.face.distance)  # the render is orthographic
+            found.append((u * q, v * q, u + (i - reach + vertex(c[j, i - 1], c[j, i], c[j, i + 1])) / (r * k),
+                          v + (j - reach + vertex(c[j - 1, i], c[j, i], c[j + 1, i])) / (r * k)))
+    if len(found) < 100:
+        return None
+    f = np.array(found)
+    one, nil = np.ones(len(f)), np.zeros(len(f))
+    # seen = scale and turn (a, b) about the centre, then a shift
+    A = np.vstack([np.stack([f[:, 0], -f[:, 1], one, nil], 1), np.stack([f[:, 1], f[:, 0], nil, one], 1)])
+    Y = np.concatenate([f[:, 2], f[:, 3]])
+    wt = np.ones(len(f))
+    for _ in range(20):  # few patches found in the wrong place mustn't count
+        ww = np.sqrt(np.concatenate([wt, wt]))
+        m = np.linalg.lstsq(A * ww[:, None], Y * ww, rcond=None)[0]
+        left = np.hypot(*(Y - A @ m).reshape(2, -1)) * 1600
+        wt = 1 / np.maximum(1, left)
+    return {"turn": math.degrees(math.atan2(m[1], m[0])), "scale": math.hypot(m[0], m[1]),
+            "shift": (float(m[2] * r), float(m[3] * r)), "places": len(f), "left": float(np.median(left)),
+            "before": float(np.median(np.hypot(f[:, 2] - f[:, 0], f[:, 3] - f[:, 1]))) * 1600}
+
+
+def by_map(p: Piece, tool: tuple[str, str] | None) -> bool:
+    """Turns, scales and moves the piece to lie on the Moon's measured heights."""
+    m = map_offset(p, tool) if tool else None
+    if not m:
+        print(f"{p.id}: not checked against the map")
+        return False
+    if abs(m["turn"]) > 1.5 or abs(m["scale"] - 1) > 0.02 or m["left"] > 2.5:
+        print(f"{p.id}: the map disagrees (turn {m['turn']:+.2f}°, ×{m['scale']:.4f}, {m['left']:.1f} px left over); left as it was")
+        return False
+    cx, cy, r = p.circle
+    p.circle = (cx + m["shift"][0], cy + m["shift"][1], r * m["scale"])
+    p.north += m["turn"]
+    how = (f"set on the Moon's measured heights at {m['places']} places: turned {m['turn']:+.2f}°, size ×{m['scale']:.4f}, "
+           f"moved {math.hypot(*m['shift']):.1f} px; typically {m['left']:.1f} px left over (of a 1600 px radius)")
+    p.north_how += "; then " + how
+    print(f"{p.id}: {how} (was {m['before']:.1f})")
+    return True
+
+
 def project(p: Piece, R: int, size: int, need_sun: bool = True) -> None:
     """The piece on the standard face: lunar north up, east right, mean
     libration. Also where it holds good data and the Sun's height there."""
@@ -498,6 +605,8 @@ def project(p: Piece, R: int, size: int, need_sun: bool = True) -> None:
     toward = v[0] * obs[0] + v[1] * obs[1] + v[2] * obs[2]
     sx = v[0] * right[0] + v[1] * right[1] + v[2] * right[2]
     sy = v[0] * up[0] + v[1] * up[1] + v[2] * up[2]
+    q = nearness(toward, p.face.distance)
+    sx, sy = sx * q, sy * q
     phi = math.radians(p.north)
     mx = (cx + r * (sx * math.cos(phi) + sy * math.sin(phi))).astype(np.float32)
     my = (cy + r * (sx * math.sin(phi) - sy * math.cos(phi))).astype(np.float32)
@@ -869,7 +978,7 @@ def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
         project(p, R, size)
 
 
-def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
+def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = None) -> list[Piece]:
     """Lines every piece up with the others; returns those placed."""
     # Every piece is matched, crater by crater, to pieces already placed,
     # starting from the anchor: the mosaic whose turn the bright limb
@@ -882,6 +991,7 @@ def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
         sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
     anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.blend, p.face.lit_percent))
     by_crater_rims(anchor)
+    by_map(anchor, tool)
     project(anchor, R, size)
     anchor.north_how += "; the anchor"
     print(f"{anchor.id}: {anchor.north_how}")
@@ -920,6 +1030,9 @@ def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
                 check_parts(p, placed, R, size, near)
     if anchor.kind == "mosaic":
         check_parts(anchor, placed, R, size, near)
+    for p in placed:  # each mosaic set on the map itself, so errors don't add up along the chain
+        if p is not anchor and p.kind == "mosaic" and by_map(p, tool):
+            project(p, R, size)
     for p in waiting:
         why = f"the craters would move it implausibly: {implausible[p.id]}" if p.id in implausible \
             else "no piece's craters matched it"
@@ -930,7 +1043,8 @@ def place(ok: list[Piece], R: int, size: int) -> list[Piece]:
 def selenographic(p: Piece) -> dict:
     """Where the Moon lies in the piece's own image, for a lat/lon grid:
     the disc's centre and radius (pixels, origin top left), lunar north's
-    angle from up (counterclockwise positive) and the sub-Earth point."""
+    angle from up (counterclockwise positive), the sub-Earth point, and how
+    far away we were (distance_radii: see nearness())."""
     cx, cy, r = p.circle
     lon, lat = p.face.libration
     d = {"cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
@@ -938,7 +1052,7 @@ def selenographic(p: Piece) -> dict:
          # Where lunar north would point with the zenith up (the ephemeris):
          # north_deg minus this is how far the image is turned from zenith up.
          "zenith_up_north_deg": round((-p.face.north_from_zenith + 180) % 360 - 180, 2),
-         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3),
+         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3), "distance_radii": round(p.face.distance, 1),
          "sub_solar_lat": round(p.face.sub_solar[1], 3), "sub_solar_lon": round(p.face.sub_solar[0], 3),
          "mirrored": False,
          "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -959,7 +1073,7 @@ def maptool() -> tuple[str, str] | None:
     """The maptool executable and its data folder from config/maptool.local.toml,
     or None (with a warning) when they aren't set up."""
     if not MAPTOOL_CONFIG.exists():
-        print(f"Companions: skipped (no {MAPTOOL_CONFIG.relative_to(mf.REPO)}; see config/maptool.example.toml)")
+        print(f"maptool: none (no {MAPTOOL_CONFIG.relative_to(mf.REPO)}; see config/maptool.example.toml)")
         return None
     try:
         c = tomllib.loads(MAPTOOL_CONFIG.read_text())
@@ -1073,7 +1187,7 @@ def main() -> None:
         lib = p.face.libration
         print(f"{p.id}: {p.camera}, {p.face.lit_percent:.0f}% lit, {'waxing' if p.face.waxing else 'waning'}, "
               f"libration {lib[0]:+.1f}° {lib[1]:+.1f}°, r {p.circle[2]:.0f} px, north {p.north:.1f}° ({p.north_how})")
-    placed = place(ok, R, size)
+    placed = place(ok, R, size, maptool())
     for p in placed:
         for n in p.notes:
             print(f"{p.id}: {n}")
