@@ -92,10 +92,14 @@ def read_run(folder: Path) -> dict:
         run["last_tile"] = max(utc(t["end"]) for t in done if t.get("end"))
         frames = sorted(t.get("frames", 0) for t in done)
         run["frames_per_tile"] = frames[len(frames) // 2]
+        # The app saves only the sharpest share (since 2026-12-02): the
+        # camera's rate is of the frames recorded, not of those kept.
+        shot = sorted(t.get("captured") or t.get("frames", 0) for t in done)
+        run["frames_recorded"] = shot[len(shot) // 2]
         secs = sorted((utc(t["end"]) - utc(t["start"])).total_seconds() for t in done if t.get("end"))
         if secs:
             run["seconds_per_tile"] = secs[len(secs) // 2]
-            run["fps"] = run["frames_per_tile"] / max(run["seconds_per_tile"], 1e-3)
+            run["fps"] = run["frames_recorded"] / max(run["seconds_per_tile"], 1e-3)
         run["failed"] = sorted(i for i, t in tiles.items() if t.get("state") == "failed")
         # The connection it came from: the newest setup folder before it.
         first = run["first_tile"].astimezone().strftime("%Y-%m-%d_%H-%M")
@@ -797,7 +801,9 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             ("Camera", f"{cam}" + (f"  ·  {run['frame'][0]}×{run['frame'][1]}" if run.get("frame") else "")),
             ("Filter", equipment.get(cam, {}).get("filter", "not recorded")),
             ("Shutter / gain", exp),
-            ("Frame rate", f"{run['fps']:.1f} fps  ·  {run['frames_per_tile']} frames/tile  ·  {run['seconds_per_tile']:.1f} s/tile"
+            ("Frame rate", f"{run['fps']:.1f} fps  ·  {run['seconds_per_tile']:.0f} s/tile  ·  "
+             + (f"{run['frames_recorded']} frames/tile, best {run['frames_per_tile']} kept"
+                if run["frames_recorded"] > run["frames_per_tile"] else f"{run['frames_per_tile']} frames/tile")
              if run.get("fps") else "?"),
             ("Moon Mosaic", (commit_line(run["version"]) or run["version"]) + (" (estimated)" if run["version_estimated"] else "")),
         ])
@@ -1107,7 +1113,7 @@ def update_log(data: Path, run: dict, folder: Path) -> tuple[dict, dict]:
         e["version"] = run["version"]
         e["version_estimated"] = run["version_estimated"]
     run["version"], run["version_estimated"] = e["version"], e.get("version_estimated", False)
-    for k in ("camera", "tiles_planned", "tiles_captured", "exposure_ms", "gain", "frames_per_tile"):
+    for k in ("camera", "tiles_planned", "tiles_captured", "exposure_ms", "gain", "frames_per_tile", "frames_recorded"):
         if run.get(k) is not None:
             e[k] = run[k]
     if run.get("first_tile"):
