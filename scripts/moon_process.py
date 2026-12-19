@@ -6,12 +6,13 @@
 # ///
 """Turns a Moon mosaic session into one image (ADR 0019, step 6).
 
-    moon_process.py <session folder> [--quick] [--pss PATH] [--hugin DIR]
+    moon_process.py <session folder> [--stacker rust|pss|quick] [--pss PATH] [--hugin DIR]
                     [--reference IMAGE ...]
 
-1. Stack each captured tile's SER: Planetary System Stacker in Surface mode,
-   or, with --quick or without PSS, a lucky-imaging stack here (the sharpest
-   quarter of the frames, aligned by phase correlation and averaged).
+1. Stack each captured tile's SER with this project's stacker (rust/crates/
+   moon-stack, ADR 0023): the sharpest quarter of the recorded frames round
+   each point, the air's distortion followed. --stacker pss uses Planetary
+   System Stacker in Surface mode; quick, a simple stack here.
    With --reference (any picture of the Moon that night: a DWARF 3 shot,
    another mosaic), each tile is first found in the picture by its craters,
    and that place stands in for the log's: for runs whose log was far off
@@ -58,6 +59,8 @@ import tifffile
 
 HUGIN_DEFAULT = "/Applications/Hugin/tools_mac"
 PSS_DEFAULT = "~/venvs/pss/bin/PlanetarySystemStacker"
+# This project's own stacker (rust/crates/moon-stack), built by moon-process.sh.
+RUST_STACKER = Path(__file__).resolve().parent.parent / "rust/target/release/cwb-moon-stack"
 
 
 # Session log ----------------------------------------------------------------
@@ -222,6 +225,15 @@ def pss_stack(pss: str, ser: Path, out: Path, share: float = 0.25) -> bool:
         return False
     shutil.move(result, out)
     return True
+
+
+def rust_stack(ser: Path, out: Path, share: float = 0.25) -> bool:
+    """This project's own stacker: the frame's full size, no border."""
+    r = subprocess.run([RUST_STACKER, ser, out, "--share", f"{share:.4f}"], capture_output=True, text=True)
+    if r.returncode:
+        print(f"\n  {ser.name}: {r.stderr.strip()}")
+        out.unlink(missing_ok=True)
+    return r.returncode == 0
 
 
 # Placement from the images ---------------------------------------------------
@@ -693,8 +705,10 @@ def stitch(
     # 2% of the disk, a notch in the limb and patches by it).
     # enblend refuses a remap the others cover almost wholly ("excessive
     # image overlap"; 2026-12-16_20-09: limb tiles masked to slivers 98.6–
-    # 99.9% inside their neighbours): then the most covered is left out and
-    # the blend tried again.
+    # 99.9% inside their neighbours), or finds no seam line for it
+    # ("degenerate image/mask geometry"), or crashes on it (both with the
+    # Rust stacker's untrimmed tiles, 2026-12-16_20-22): then the most
+    # covered is left out and the blend tried again.
     while True:
         try:
             hugin(
@@ -704,9 +718,9 @@ def stitch(
             )
             break
         except subprocess.CalledProcessError as e:
-            if b"excessive image overlap" not in (e.stderr or b"") or not set_aside_most_covered(
-                sorted(work.glob("remap*.tif"))
-            ):
+            refusals = (b"excessive image overlap", b"degenerate image/mask geometry")
+            refused = e.returncode < 0 or any(m in (e.stderr or b"") for m in refusals)
+            if not refused or not set_aside_most_covered(sorted(work.glob("remap*.tif"))):
                 raise
     return kept, reset
 
@@ -973,7 +987,9 @@ def positions(pto: Path) -> list[tuple[float, float, float]]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("session", type=Path)
-    ap.add_argument("--quick", action="store_true", help="stack here, without PSS")
+    ap.add_argument("--stacker", choices=["rust", "pss", "quick"], default="rust",
+                    help="this project's own (default), Planetary System Stacker, or the script's quick one")
+    ap.add_argument("--quick", action="store_true", help="the same as --stacker quick")
     ap.add_argument("--pss", default=os.environ.get("PSS", PSS_DEFAULT))
     ap.add_argument("--hugin", default=os.environ.get("HUGIN_TOOLS", HUGIN_DEFAULT))
     ap.add_argument("--reference", type=Path, action="append", default=[],
@@ -998,19 +1014,27 @@ def main() -> None:
             "or give --hugin DIR)."
         )
     pss = os.path.expanduser(args.pss)
-    use_pss = not args.quick and os.access(pss, os.X_OK)
+    stacker = "quick" if args.quick else args.stacker
+    if stacker == "rust" and not os.access(RUST_STACKER, os.X_OK):
+        sys.exit("The Rust stacker isn't built: run scripts/moon-process.sh, or cargo build --release -p cwb-moon-stack.")
+    use_pss = stacker == "pss" and os.access(pss, os.X_OK)
+    if stacker == "pss" and not use_pss:
+        stacker = "quick"
     work = folder / "processing"
     (work / "stacked").mkdir(parents=True, exist_ok=True)
 
-    how = "Planetary System Stacker" if use_pss else "the quick stack"
+    how = {"pss": "Planetary System Stacker", "rust": "the Rust stacker", "quick": "the quick stack"}[stacker]
     print(f"{len(tiles)} tiles of {len(plan['tiles'])} planned; stacking with {how}.")
     stacked = []
-    quick = []  # tiles PSS couldn't align (mostly sky), stacked here instead
+    quick = []  # tiles the stacker couldn't align (mostly sky), stacked here instead
     for n, tile in enumerate(tiles, 1):
         ser = raw / tile["file"]
         out = work / "stacked" / (Path(tile["file"]).stem + ".tif")
-        if not out.exists() and not (use_pss and pss_stack(pss, ser, out, tile["share"])):
-            if use_pss:
+        stacked_it = out.exists()
+        if not stacked_it and stacker != "quick":
+            stacked_it = pss_stack(pss, ser, out, tile["share"]) if use_pss else rust_stack(ser, out, tile["share"])
+        if not stacked_it:
+            if stacker != "quick":
                 quick.append(tile["id"])
             tifffile.imwrite(out, quick_stack(ser, tile["share"]), compression="lzw")
         stacked.append((tile, out))
@@ -1018,7 +1042,7 @@ def main() -> None:
     print()
     if quick:
         ids = ", ".join(str(i) for i in quick)
-        print(f"  PSS found too little to align on in tiles {ids}; quick-stacked those.")
+        print(f"  {how[0].upper()}{how[1:]} couldn't stack tiles {ids} (PSS: too little to align on); quick-stacked those.")
     REPORT.update(tiles_stacked=len(tiles), tiles_planned=len(plan["tiles"]), stacker=how, quick_stacked=quick)
 
     match_channels([p for _, p in stacked])

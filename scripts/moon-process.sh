@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Stacks and stitches a Moon mosaic session into <session>/Moon_<session>.tif (then moon_finish.py: captures/, JPEG, report.pdf, run log)
-# (ADR 0019, step 6): Planetary System Stacker per tile, then Hugin seeded
+# (ADR 0019, step 6; ADR 0023): the Rust stacker per tile, then Hugin seeded
 # from the session log. Run on the desktop Mac.
-#   scripts/moon-process.sh <session folder> [--quick] [--pss PATH] [--hugin DIR]
-#     --quick       stack with the script's own quick stack instead of PSS
+#   scripts/moon-process.sh <session folder> [--stacker rust|pss|quick] [--pss PATH] [--hugin DIR]
+#     --stacker     rust, this project's own (default; needs cargo); pss,
+#                   Planetary System Stacker; or quick, the script's simple
+#                   one (also --quick)
 #     --pss PATH    PlanetarySystemStacker (default ~/venvs/pss/bin/…, or $PSS)
 #     --hugin DIR   Hugin's command-line tools (default
 #                   /Applications/Hugin/tools_mac, or $HUGIN_TOOLS)
@@ -15,6 +17,10 @@ if ! command -v uv >/dev/null; then
   echo "Needs uv: brew install uv" >&2
   exit 1
 fi
+case " $* " in
+  *" --quick "* | *" --stacker quick "* | *" --stacker=quick "* | *" --stacker pss "* | *" --stacker=pss "*) ;;
+  *) (cd "$here/../rust" && cargo build --release --locked --quiet -p cwb-moon-stack) ;;
+esac
 # A native Python (uv may otherwise pick an Intel one under Rosetta).
 arch="$(uname -m | sed 's/arm64/aarch64/')"
 exec uv run --quiet --python "cpython-3.10+-macos-$arch-none" --script \

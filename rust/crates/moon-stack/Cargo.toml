@@ -1,0 +1,19 @@
+[package]
+name = "cwb-moon-stack"
+description = "Stacks a tile's video of the Moon: sharpest frames, aligned locally, averaged"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rayon = "1.12.0"
+rustfft = "6.4.1"
+tiff = { version = "0.11.3", default-features = false, features = ["lzw"] }
+
+[lints]
+workspace = true

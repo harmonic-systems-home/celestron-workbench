@@ -25,3 +25,5 @@ Each ADR records one decision, why it was made, and what it costs. To change a d
 | [0019](0019-moon-mosaic-app.md) | A Moon mosaic app driven by motor positions | Accepted |
 | [0020](0020-gps-replies-test.md) | Testing whether the hand controller takes GPS replies | Accepted |
 | [0021](0021-moon-centre-by-survey.md) | Finding the Moon's centre by survey, and earthshine tiles | Proposed |
+| [0022](0022-attended-moon-acquisition.md) | Attended Moon acquisition, camera-closed-loop | Proposed |
+| [0023](0023-moon-stacker.md) | Our own stacker for the Moon mosaics | Accepted |

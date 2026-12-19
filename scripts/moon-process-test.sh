@@ -25,10 +25,17 @@ echo "== Quick stack"
 "$root/scripts/moon-process.sh" "$work/session" --quick
 check
 
-if [ "${1:-}" = "--pss" ]; then
-  echo "== Planetary System Stacker"
+again() {
   rm -rf "$work/session/processing" "$work/session"/Moon_*.tif "$work/session"/Moon_*.jpg "$work/session/report.pdf"
   mv "$work/session/captures/"* "$work/session/" 2>/dev/null || true
-  "$root/scripts/moon-process.sh" "$work/session"
+  "$root/scripts/moon-process.sh" "$work/session" --stacker "$1"
   check
+}
+
+echo "== Rust stacker"
+again rust
+
+if [ "${1:-}" = "--pss" ]; then
+  echo "== Planetary System Stacker"
+  again pss
 fi
