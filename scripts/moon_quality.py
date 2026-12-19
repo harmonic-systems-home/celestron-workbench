@@ -76,7 +76,30 @@ def overall(r: np.ndarray, i: np.ndarray) -> tuple[int, int]:
     return int(y - h * (y > h / 2)), int(x - w * (x > w / 2))
 
 
+def whole_turn(render: np.ndarray, image: np.ndarray) -> float:
+    """Degrees the picture must be turned (as scipy turns) to lie as the
+    render does, to 0.1°, from quarter-size views."""
+    def view(a: np.ndarray) -> np.ndarray:
+        s = ndi.zoom(ndi.gaussian_filter(a, 2), 0.25, order=1)
+        s = ndi.gaussian_filter(s, 1) - ndi.gaussian_filter(s, 5)
+        side = 1100
+        out = np.zeros((side, side), np.float32)
+        h, w = min(side, s.shape[0]), min(side, s.shape[1])
+        out[:h, :w] = s[:h, :w]
+        return out
+    r = np.conj(np.fft.rfft2(view(render)))
+    small = view(image)
+
+    def fit(deg: float) -> float:
+        return float(np.fft.irfft2(np.fft.rfft2(ndi.rotate(small, deg, reshape=False, order=1)) * r).max())
+    best = max(np.arange(-4, 4.01, 0.5), key=fit)
+    return float(max(np.arange(best - 0.4, best + 0.41, 0.1), key=fit))
+
+
 def measure(render: np.ndarray, image: np.ndarray) -> dict:
+    turn = whole_turn(render, image)
+    if abs(turn) > 0.05:
+        image = ndi.rotate(image, turn, reshape=False, order=3)
     rb, ib = band(render), band(image)
     gy, gx = overall(rb, ib)
     plain = np.median(np.abs(rb)[render > LIT])
@@ -105,7 +128,7 @@ def measure(render: np.ndarray, image: np.ndarray) -> dict:
         off = np.hypot(*(d - a @ k).T)
         keep = off < max(1.5, 3.5 * np.median(off))
     contrast, agreement = detail(render, image, p[keep], d[keep])
-    return {"places": len(p), "median_px": float(np.median(off)), "p95_px": float(np.percentile(off, 95)),
+    return {"turned_deg": round(turn, 1), "places": len(p), "median_px": float(np.median(off)), "p95_px": float(np.percentile(off, 95)),
             "over_3px": float((off > 3).mean()), "match": float(np.median(match)),
             "contrast": contrast.tolist(), "agreement": agreement.tolist()}
 
@@ -147,7 +170,7 @@ def main() -> None:
     print("detail, px".ljust(22) + "".join(f"{a:g}-{b:g}".rjust(9) for a, b in zip(SIZES[:-1], SIZES[1:])))
     for path in args.images:
         m = out[str(path)] = measure(render, grey(path))
-        print(f"\n{path.name}: {m['places']} places; off by median {m['median_px']:.2f} px, "
+        print(f"\n{path.name}: turned {m['turned_deg']:+.1f}° to match; {m['places']} places; off by median {m['median_px']:.2f} px, "
               f"95% within {m['p95_px']:.2f}, {m['over_3px']:.1%} over 3; match {m['match']:.3f}")
         for what in ("contrast", "agreement"):
             print(f"  {what}".ljust(22) + "".join(f"{v:9.2f}" for v in m[what]), flush=True)

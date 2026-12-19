@@ -139,7 +139,10 @@ operator-present, under the minimal motion profile.
 
 11. **Pure-alt-or-az move planning (analysis).** Plan so each step is a single-axis
     move where possible — roughly halves the chance of a wrong-motor move.
-12. **Stitch without Hugin (toward stitching in the app).** Hugin 2019.2 from
+12. **Stitch without Hugin (toward stitching in the app).** *Built in Rust
+    2026-12-19 (`crates/moon-stitch`, ADR 0024); finishing and the app are
+    still to do. Also wanted, for the desktop only: placing tiles by a reference
+    picture in Rust, such as a map rendered for the capture's time.* Hugin 2019.2 from
     Homebrew is Intel-only and runs under Rosetta (macOS warns about
     PTBatcherGUI, which holds `nona` and `enblend`). Interim fix if needed: a native
     build from the third-party tap `danwald/homebrew-hugin`, pointed at with

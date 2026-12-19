@@ -21,21 +21,24 @@ check() {
     "$root/scripts/moon_process_check.py" "$work/session"
 }
 
-echo "== Quick stack"
-"$root/scripts/moon-process.sh" "$work/session" --quick
+echo "== Quick stack, Hugin"
+"$root/scripts/moon-process.sh" "$work/session" --quick --stitcher hugin
 check
 
 again() {
   rm -rf "$work/session/processing" "$work/session"/Moon_*.tif "$work/session"/Moon_*.jpg "$work/session/report.pdf"
   mv "$work/session/captures/"* "$work/session/" 2>/dev/null || true
-  "$root/scripts/moon-process.sh" "$work/session" --stacker "$1"
+  "$root/scripts/moon-process.sh" "$work/session" "$@"
   check
 }
 
-echo "== Rust stacker"
-again rust
+echo "== Rust stacker, Hugin"
+again --stitcher hugin
+
+echo "== Rust stacker and stitcher (the defaults)"
+again
 
 if [ "${1:-}" = "--pss" ]; then
   echo "== Planetary System Stacker"
-  again pss
+  again --stacker pss --stitcher hugin
 fi

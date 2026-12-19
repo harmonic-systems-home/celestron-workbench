@@ -27,3 +27,4 @@ Each ADR records one decision, why it was made, and what it costs. To change a d
 | [0021](0021-moon-centre-by-survey.md) | Finding the Moon's centre by survey, and earthshine tiles | Proposed |
 | [0022](0022-attended-moon-acquisition.md) | Attended Moon acquisition, camera-closed-loop | Proposed |
 | [0023](0023-moon-stacker.md) | Our own stacker for the Moon mosaics | Accepted |
+| [0024](0024-moon-stitcher.md) | Our own stitcher for the Moon mosaics | Accepted |

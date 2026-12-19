@@ -6,8 +6,8 @@
 # ///
 """Turns a Moon mosaic session into one image (ADR 0019, step 6).
 
-    moon_process.py <session folder> [--stacker rust|pss|quick] [--pss PATH] [--hugin DIR]
-                    [--reference IMAGE ...]
+    moon_process.py <session folder> [--stacker rust|pss|quick] [--stitcher rust|hugin]
+                    [--pss PATH] [--hugin DIR] [--reference IMAGE ...]
 
 1. Stack each captured tile's SER with this project's stacker (rust/crates/
    moon-stack, ADR 0023): the sharpest quarter of the recorded frames round
@@ -18,7 +18,8 @@
    and that place stands in for the log's: for runs whose log was far off
    (before tracking, 2026-11-19 and -20) or whose tiles barely overlap.
    --leave-out drops tiles by id that still land wrong.
-2. Stitch with Hugin's command-line tools, each tile seeded where the session
+2. Stitch with this project's stitcher (rust/crates/moon-stitch, ADR 0024).
+   --stitcher hugin, or --reference, uses Hugin's command-line tools: each tile seeded where the session
    log says it was (encoders and calibration, in the camera's own pixels);
    cpfind finds control points only between tiles that overlap there, and
    autooptimiser refines positions only. The mosaic is in the camera's
@@ -61,6 +62,7 @@ HUGIN_DEFAULT = "/Applications/Hugin/tools_mac"
 PSS_DEFAULT = "~/venvs/pss/bin/PlanetarySystemStacker"
 # This project's own stacker (rust/crates/moon-stack), built by moon-process.sh.
 RUST_STACKER = Path(__file__).resolve().parent.parent / "rust/target/release/cwb-moon-stack"
+RUST_STITCHER = RUST_STACKER.with_name("cwb-moon-stitch")  # rust/crates/moon-stitch
 
 
 # Session log ----------------------------------------------------------------
@@ -981,6 +983,33 @@ def positions(pto: Path) -> list[tuple[float, float, float]]:
     return out
 
 
+def rust_stitch(raw: Path, work: Path, mosaic: Path, left_out: set[int]) -> None:
+    """Places, blends, colour-balances and turns the mosaic, all in one."""
+    print("Stitching with the Rust stitcher.", flush=True)
+    part = work / "stitcher.json"
+    r = subprocess.run([
+        RUST_STITCHER, raw / "session.ndjson", work / "stacked", mosaic, "--report", part,
+        "--placement", work / "placement.csv",
+        *(["--leave-out", ",".join(map(str, sorted(left_out)))] if left_out else [])])
+    if r.returncode:
+        sys.exit("The stitch failed.")
+    REPORT.update(json.loads(part.read_text()))
+    part.unlink()
+
+
+def finish_up(folder: Path, work: Path, mosaic: Path) -> None:
+    """Saves the report, then runs moon_finish.py on the session."""
+    REPORT.setdefault("stitcher", "Hugin")
+    REPORT["image"] = mosaic.name
+    (work / "stitch.json").write_text(json.dumps(REPORT, indent=1) + "\n")
+    old = folder / "mosaic.tif"  # the name before 2026-11-26
+    if old.exists():
+        old.unlink()
+    print(f"Wrote {mosaic}", flush=True)
+    finish = Path(__file__).with_name("moon_finish.py")
+    subprocess.run([str(finish), str(folder)], check=False)
+
+
 # Main -------------------------------------------------------------------------
 
 
@@ -989,6 +1018,8 @@ def main() -> None:
     ap.add_argument("session", type=Path)
     ap.add_argument("--stacker", choices=["rust", "pss", "quick"], default="rust",
                     help="this project's own (default), Planetary System Stacker, or the script's quick one")
+    ap.add_argument("--stitcher", choices=["rust", "hugin"],
+                    help="this project's own (default), or Hugin, which --reference needs and so defaults to")
     ap.add_argument("--quick", action="store_true", help="the same as --stacker quick")
     ap.add_argument("--pss", default=os.environ.get("PSS", PSS_DEFAULT))
     ap.add_argument("--hugin", default=os.environ.get("HUGIN_TOOLS", HUGIN_DEFAULT))
@@ -1008,7 +1039,13 @@ def main() -> None:
         REPORT.update(left_out_by_hand=sorted(left_out))
     if not tiles:
         sys.exit("No captured tiles in the session log.")
-    if not os.path.exists(os.path.join(args.hugin, "nona")):
+    args.stitcher = args.stitcher or ("hugin" if args.reference else "rust")
+    if args.stitcher == "rust":
+        if args.reference:
+            sys.exit("--reference needs --stitcher hugin.")
+        if not os.access(RUST_STITCHER, os.X_OK):
+            sys.exit("The Rust stitcher isn't built: run scripts/moon-process.sh, or cargo build --release -p cwb-moon-stitch.")
+    elif not os.path.exists(os.path.join(args.hugin, "nona")):
         sys.exit(
             f"Hugin's tools aren't in {args.hugin} (brew install --cask hugin, "
             "or give --hugin DIR)."
@@ -1045,6 +1082,11 @@ def main() -> None:
         print(f"  {how[0].upper()}{how[1:]} couldn't stack tiles {ids} (PSS: too little to align on); quick-stacked those.")
     REPORT.update(tiles_stacked=len(tiles), tiles_planned=len(plan["tiles"]), stacker=how, quick_stacked=quick)
 
+    mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
+    if args.stitcher == "rust":
+        rust_stitch(raw, work, mosaic, left_out)
+        finish_up(folder, work, mosaic)
+        return
     match_channels([p for _, p in stacked])
     pad_to_frame([p for _, p in stacked], plan["frameHeight"], plan["frameWidth"])
     if args.reference:
@@ -1089,7 +1131,6 @@ def main() -> None:
         print(f"  Left out, matched to no neighbour and covered by others: tiles {', '.join(map(str, left))}.")
     REPORT.update(covered_left_out=left)
     print("Stitching with Hugin (positions from the session log).")
-    mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     try:
         kept, reset = stitch(args.hugin, work, stacked, plan, mosaic)
     except subprocess.CalledProcessError as e:
@@ -1109,13 +1150,7 @@ def main() -> None:
         ids = ", ".join(str(i) for i in sorted(reset))
         print(f"  Placed from the log alone (no reliable match): tiles {ids}.")
     REPORT.update(placed_from_log_alone=sorted(reset or []), image=mosaic.name)
-    (work / "stitch.json").write_text(json.dumps(REPORT, indent=1) + "\n")
-    old = folder / "mosaic.tif"  # the name before 2026-11-26
-    if old.exists():
-        old.unlink()
-    print(f"Wrote {mosaic}")
-    finish = Path(__file__).with_name("moon_finish.py")
-    subprocess.run([str(finish), str(folder)], check=False)
+    finish_up(folder, work, mosaic)
 
 
 if __name__ == "__main__":

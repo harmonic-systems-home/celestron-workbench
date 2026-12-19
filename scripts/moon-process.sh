@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Stacks and stitches a Moon mosaic session into <session>/Moon_<session>.tif (then moon_finish.py: captures/, JPEG, report.pdf, run log)
-# (ADR 0019, step 6; ADR 0023): the Rust stacker per tile, then Hugin seeded
-# from the session log. Run on the desktop Mac.
-#   scripts/moon-process.sh <session folder> [--stacker rust|pss|quick] [--pss PATH] [--hugin DIR]
+# (ADR 0019, step 6; ADRs 0023 and 0024): the Rust stacker per tile, then the
+# Rust stitcher. Run on the desktop Mac.
+#   scripts/moon-process.sh <session folder> [--stacker rust|pss|quick] [--stitcher rust|hugin]
+#                           [--reference IMAGE] [--pss PATH] [--hugin DIR]
 #     --stacker     rust, this project's own (default; needs cargo); pss,
 #                   Planetary System Stacker; or quick, the script's simple
 #                   one (also --quick)
+#     --stitcher    rust, this project's own (default), or hugin
+#     --reference   place tiles by another picture of the Moon (uses hugin)
 #     --pss PATH    PlanetarySystemStacker (default ~/venvs/pss/bin/…, or $PSS)
 #     --hugin DIR   Hugin's command-line tools (default
 #                   /Applications/Hugin/tools_mac, or $HUGIN_TOOLS)
@@ -20,6 +23,11 @@ fi
 case " $* " in
   *" --quick "* | *" --stacker quick "* | *" --stacker=quick "* | *" --stacker pss "* | *" --stacker=pss "*) ;;
   *) (cd "$here/../rust" && cargo build --release --locked --quiet -p cwb-moon-stack) ;;
+esac
+case " $* " in
+  *" --stitcher hugin "* | *" --stitcher=hugin "* | *" --reference "* | *" --reference="*) ;;
+  *)
+    (cd "$here/../rust" && cargo build --release --locked --quiet -p cwb-moon-stitch) ;;
 esac
 # A native Python (uv may otherwise pick an Intel one under Rosetta).
 arch="$(uname -m | sed 's/arm64/aarch64/')"

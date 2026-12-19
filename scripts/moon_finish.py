@@ -826,7 +826,8 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
             pl = [("Pipeline", f"1. Stack each tile: {stitch.get('stacker')}"
                    + (f" (quick stack for {len(stitch['quick_stacked'])} with too little to align on)" if stitch.get("quick_stacked") else "")),
                   ("", "2. Place tiles from the images (every overlapping pair)"),
-                  ("", "3. Stitch with Hugin (seeded from the log; nearest-feature seams)"),
+                  ("", "3. Stitch with Hugin (seeded from the log; nearest-feature seams)" if stitch.get("stitcher", "Hugin") == "Hugin"
+                   else f"3. Stitch with {stitch['stitcher']} (tiles fitted to each other all over their overlaps)"),
                   ("", "4. Balance colour; turn to the sky's view, altitude up, by quarter turns")]
             if "pairs_matched" in stitch:
                 pl.append(("Matches", f"{stitch['pairs_matched']} pairs, {stitch['pairs_agree']} agree; "
@@ -838,6 +839,9 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
                            f"{stitch['log_off_worst_arcsec']}″  ·  {stitch['tiles_over_60_arcsec']} over 60″"))
             if stitch.get("control_points"):
                 pl.append(("Control points", str(stitch["control_points"])))
+            if "overlap_off_median_px" in stitch:
+                pl.append(("Overlaps", f"{stitch['overlap_off_median_px']:.2f} px apart (95% within {stitch['overlap_off_p95_px']:.1f}); "
+                           f"{stitch['seam_off_median_px']:.2f} px ({stitch['seam_off_p95_px']:.1f}) once shared between tiles"))
             if stitch.get("colour_gains"):
                 pl.append(("Colour balance", "red ×{:.2f} · green ×{:.2f} · blue ×{:.2f}".format(*stitch["colour_gains"])))
             if stitch.get("orientation"):

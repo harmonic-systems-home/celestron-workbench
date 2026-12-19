@@ -57,6 +57,12 @@ def main() -> None:
     mosaic = tifffile.imread(mosaic_path(folder)).astype(np.float32)
     covered = mosaic[..., -1] > 0 if mosaic.ndim == 3 else np.ones(mosaic.shape, bool)
     mosaic = mosaic[..., 0] if mosaic.ndim == 3 else mosaic
+    # The Rust stitcher leaves off rows and columns no tile reached: put the
+    # rest in the middle, and allow for what that may shift it by.
+    spare = [t - m for t, m in zip(truth.shape, mosaic.shape)]
+    if any(spare) and all(0 <= d <= 0.1 * t for d, t in zip(spare, truth.shape)):
+        pad = [(d // 2, d - d // 2) for d in spare]
+        mosaic, covered = np.pad(mosaic, pad), np.pad(covered, pad)
     if mosaic.shape != truth.shape:
         sys.exit(f"FAIL: mosaic {mosaic.shape}, truth {truth.shape}")
 
@@ -82,7 +88,7 @@ def main() -> None:
         f"{good:.0%} of {len(scores)} detailed blocks ≥ 0.85 (worst {min(scores):.2f})"
     )
     failures = []
-    if max(abs(dy), abs(dx)) > 8:
+    if any(abs(o) > 8 + max(0, d) / 2 for o, d in zip((dy, dx), spare)):
         failures.append("off centre")
     if coverage < 0.99:
         failures.append("gaps")

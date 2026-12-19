@@ -35,13 +35,13 @@ The tile keeps the frame's full size; PSS trims it. `moon-process.sh` uses it by
 | 12-16 20:22 | 0.94 | 0.92 | 0.76 | 0.77 |
 | 12-16 20:30 | 1.13 | 0.82 | 0.74 | 0.76 |
 | 12-17 17:09 | 1.13 | 0.98 | 0.27 | 0.26 |
-| 12-17 17:14 | 0.63 | 0.53 | 0.36 | 0.37 |
+| 12-17 17:14 | 0.91 | 0.88 | 0.45 | 0.46 |
 | 12-17 17:22 | 1.11 | 0.81 | 0.48 | 0.47 |
 
-One pixel is about 1.1 km, or 0.6″. The two 2026-12-18 runs have no render; by eye the mosaics match. In the sharpened JPEG of 12-16 20:22 the contrast at 7–9 px goes from 0.36 to 0.97 and the agreement from 0.88 to 0.90, so sharpening brings detail back without making it up; at 9–24 px it overshoots by about 10%.
+(The 17:14 row was scored again after `moon_quality.py` learned to allow for a whole turn: that mosaic is 1.4° off the render.) One pixel is about 1.1 km, or 0.6″. The two 2026-12-18 runs have no render; by eye the mosaics match. In the sharpened JPEG of 12-16 20:22 the contrast at 7–9 px goes from 0.36 to 0.97 and the agreement from 0.88 to 0.90, so sharpening brings detail back without making it up; at 9–24 px it overshoots by about 10%.
 
 ## Costs and open points
 
-- Untrimmed tiles give enblend limb slivers it refuses or crashes on; `moon_process.py` now leaves out the most covered one in either case. A blender of our own would end that.
+- Untrimmed tiles give enblend limb slivers it refuses or crashes on; `moon_process.py` now leaves out the most covered one in either case. The stitcher of [ADR 0024](0024-moon-stitcher.md) has its own blender.
 - The render has errors of its own, so position figures are upper limits.
-- Still to port: placing, blending, colour balance, finishing and the report.
+- Still to port: finishing and the report.
