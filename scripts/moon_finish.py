@@ -567,11 +567,20 @@ def turn_to_zenith(src: Path, run: dict) -> None:
             reach &= out[..., -1] > 0
         rows, cols = np.nonzero(reach.any(axis=1))[0], np.nonzero(reach.any(axis=0))[0]
         out = out[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+        cov_path = src.parent / "processing" / "coverage.png"
+        if not has_alpha and cov_path.exists():  # what the tiles cover turns with it
+            from PIL import Image
+
+            cov = np.asarray(Image.open(cov_path).convert("L")) > 0
+            if cov.shape == lum.shape:
+                cov = nd.rotate(cov.astype(np.float32), -turn, reshape=True, order=1) > 0.5
+                Image.fromarray(cov[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]).save(cov_path, optimize=True)
         out = out.clip(0, top).round().astype(img.dtype)
         grey = out.shape[-1] - (1 if has_alpha else 0) == 1
         extras = ["unassalpha"] if has_alpha else None
         tifffile.imwrite(src, out if out.shape[-1] > 1 else out[..., 0],
                          photometric="minisblack" if grey else "rgb", extrasamples=extras, compression="lzw")
+        note_finish(src.parent, selenographic=None)  # measured on the picture before it was turned
     note_finish(src.parent, zenith_turn=record)
     print(f"{src.parent.name}: turned {abs(turn):.1f}° {'clockwise' if turn > 0 else 'counterclockwise'} "
           f"to put the zenith up ({how}).")
@@ -648,6 +657,40 @@ def sharpen(lum):
                  "noise_after_pct": round(100 * flat_noise(out, lit) / level, 2)}
 
 
+def coordinates(src: Path, run: dict) -> None:
+    """Where the Moon lies in a fresh mosaic, from the rims of known craters
+    (moon_place.py): "selenographic" in finish.json. A Moon near full, which
+    its bright limb couldn't turn, is turned by them and measured again."""
+    fin_path = src.parent / "processing" / "finish.json"
+
+    def record() -> dict:
+        return json.loads(fin_path.read_text()) if fin_path.exists() else {}
+
+    if "selenographic" in record() or run.get("simulated"):
+        return
+    import moon_composite as mc
+
+    for _ in range(2):
+        d = mc.place_run(src, run)
+        if not d:
+            print(f"{src.parent.name}: no coordinates (its craters couldn't be placed).")
+            return
+        note_finish(src.parent, selenographic=d)
+        if not record().get("zenith_turn", {}).get("why_not"):
+            return
+        turn_to_zenith(src, run)
+        if "selenographic" in record():
+            return  # it was up already
+
+
+def put_in_jpeg(jpeg: Path, fin: dict) -> None:
+    if d := fin.get("selenographic"):
+        import moon_composite as mc
+
+        if "format" in d:
+            mc.embed(jpeg, d)
+
+
 def make_jpeg(folder: Path, run: dict | None = None, finisher: str = "python") -> Path | None:
     """Moon_<name>.jpg beside the TIFF (or the hand-made PNG): greyscale,
     stretched by TONE_K, quality 95. No Orientation tag (2026-11-18: one
@@ -665,10 +708,12 @@ def make_jpeg(folder: Path, run: dict | None = None, finisher: str = "python") -
             rust_finish(src, run or {})
         turn_to_zenith(src, run or {})
         flatten_tiff(src)
+        coordinates(src, run or {})
     fin_path = folder / "processing" / "finish.json"
     fin = json.loads(fin_path.read_text()) if fin_path.exists() else {}
     current = fin.get("jpeg", {}).get("sharpen") or src.suffix != ".tif"
     if out.exists() and out.stat().st_mtime >= src.stat().st_mtime and current:
+        put_in_jpeg(out, fin)
         return out
     import numpy as np
     from PIL import Image
@@ -695,6 +740,7 @@ def make_jpeg(folder: Path, run: dict | None = None, finisher: str = "python") -
     note_finish(folder, jpeg={"black": round(float(black)), "white": round(float(white)), "full_scale": int(top),
                               "tone_k": TONE_K, "quality": JPEG_QUALITY, "greyscale": True,
                               "sharpen": sharpened})
+    put_in_jpeg(out, fin)
     print(f"{folder.name}: wrote {out.name}.")
     return out
 

@@ -23,12 +23,12 @@ For each piece:
 1. Its time gives, from the ephemeris, how the Moon faced us then (the
    libration, up to about 7° each way), the turn between its north and the
    zenith, and where the Sun stood over every part of it.
-2. The limb's circle gives its centre and size. Images turned zenith up are
-   checked against the bright limb's direction (moon_finish.py); a near-full
-   Moon, whose bright limb has no direction, is turned to match the others'
-   craters. With maptool set up (config/maptool.local.toml), each mosaic is
-   then set on maptool's picture of the same view, made from the Moon's
-   measured heights, which places it to about a pixel.
+2. The limb's circle gives its centre and size, and the bright limb which way
+   is up, to a degree or two. The rims of some hundreds of known craters then
+   place it to about a pixel (moon_place.py), by itself. A piece with too few
+   is matched, crater by crater, to the others. With maptool set up
+   (config/maptool.local.toml), each mosaic is last checked against maptool's
+   picture of the same view, made from the Moon's measured heights.
 3. It is reprojected onto one standard face: the mean libration, lunar north
    up, Mare Crisium to the right, the Moon's radius --radius pixels.
 4. Each place on the composite takes the piece whose Sun stood lowest
@@ -50,7 +50,8 @@ Writes, in <data folder>/Composite/, for each lighting:
 
 and each image's coordinates (selenographic: where its disc lies, which way
 lunar north points, the sub-Earth and sub-solar points): a mosaic's in its
-run's processing/finish.json, the DWARF images' in Composite/selenographic.json.
+run's processing/finish.json and in its JPEG (moon_xmp.py), the DWARF images'
+in Composite/selenographic.json.
 
 With --companions and config/maptool.local.toml (see
 config/maptool.example.toml), each image whose coordinates are written also
@@ -91,6 +92,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import moon_finish as mf
+import moon_place
+import moon_xmp
 
 HOME_TZ = dt.timezone(dt.timedelta(hours=-8))  # the site's winter time, for names without a zone
 SUN_BEST, SUN_LOW, SUN_HIGH = 8.0, 1.5, 30.0  # degrees above the local horizon
@@ -101,21 +104,6 @@ MIN_CRATERS = 30  # matched features for a piece to be placed
 MAX_TURN, MAX_SCALE = 8.0, 0.25  # degrees; fraction of the size (a partial mosaic's limb fits loosely: 2026-11-19 re-stitched, 24% large)
 ISLAND_MIN = 0.003  # of the disc: a mosaic's separate part checked on its own
 LEVEL_SCALE = 0.04  # of the radius: brightness matched to the base over this
-# Sharp-rimmed craters (IAU Gazetteer of Planetary Nomenclature: latitude,
-# east longitude, diameter in km) whose rims fix the anchor's turn and
-# centre absolutely. The bright limb alone left 2026-12-16_20-30 0.7° off.
-CRATERS = [
-    ("Cassini", 40.25, 4.64, 56.9), ("Theophilus", -11.45, 26.28, 98.6), ("Cyrillus", -13.2, 24.0, 97.8),
-    ("Catharina", -18.0, 23.6, 98.8), ("Archimedes", 29.72, -3.99, 81.0), ("Aristillus", 33.88, 1.21, 54.4),
-    ("Autolycus", 30.68, 1.49, 38.9), ("Aliacensis", -30.6, 5.2, 79.7), ("Manilius", 14.45, 9.06, 38.4),
-    ("Menelaus", 16.27, 15.97, 26.0), ("Plinius", 15.36, 23.61, 41.6), ("Posidonius", 31.88, 29.99, 95.6),
-    ("Ptolemaeus", -9.16, -1.85, 153.8), ("Maurolycus", -41.96, 13.98, 114.0), ("Aristoteles", 50.24, 17.32, 87.6),
-    ("Eudoxus", 44.27, 16.23, 67.2), ("Proclus", 16.06, 46.84, 26.9), ("Godin", 1.82, 10.16, 34.0),
-    ("Agrippa", 4.09, 10.46, 44.0), ("Dionysius", 2.77, 17.29, 17.3), ("Copernicus", 9.62, -20.08, 96.1),
-    ("Eratosthenes", 14.47, -11.32, 58.8), ("Reinhold", 3.28, -22.86, 42.0), ("Kepler", 8.12, -38.0, 29.5),
-    ("Aristarchus", 23.73, -47.49, 40.0), ("Bullialdus", -20.7, -22.2, 60.7), ("Tycho", -43.31, -11.36, 85.3),
-    ("Plato", 51.62, -9.38, 100.7), ("Timocharis", 26.7, -13.1, 33.0), ("Langrenus", -8.86, 61.04, 127.0),
-]
 MOON_KM = 1737.4
 
 
@@ -250,6 +238,7 @@ class Piece:
     notes: list[str] = field(default_factory=list)
     blend: bool = True  # in the composite (else only measured, for its coordinates)
     size: tuple[int, int] | None = None  # the image's width and height, pixels
+    placed: dict | None = None  # how it was placed, and how well
 
 
 def local_time(s: str) -> dt.datetime:
@@ -366,13 +355,12 @@ def load(p: Piece) -> None:
 def uncovered_zeros(lum):
     """What a flattened mosaic covers: everything but its large areas of
     exact zero, which no tile reached (moon_finish.py writes them as 0)."""
-    import cv2
     from scipy import ndimage as nd
 
     k = max(1, round(max(lum.shape) / 1500))
     zero = (lum[::k, ::k] == 0).astype(np.uint8)
-    big = nd.binary_opening(zero, structure=np.ones((9, 9))).astype(np.uint8)
-    return cv2.resize(big, (lum.shape[1], lum.shape[0]), interpolation=cv2.INTER_NEAREST) == 0
+    big = nd.binary_opening(zero, structure=np.ones((9, 9)))
+    return ~np.repeat(np.repeat(big, k, 0), k, 1)[:lum.shape[0], :lum.shape[1]]
 
 
 def orient(p: Piece) -> None:
@@ -395,97 +383,30 @@ def orient(p: Piece) -> None:
             p.north_how = f"zenith up, corrected {off:+.1f}° by the bright limb"
 
 
-def crater_rims(p: Piece) -> dict | None:
-    """How far the piece's turn and centre are off, by the rims of known
-    craters: each rim, as the ephemeris and p.north/p.circle put it, is
-    turned about the disc's centre and moved until it lies on the image's
-    sharpest edges. Returns the turn (degrees clockwise, to add to p.north),
-    the shift (pixels, to add to the centre), the craters used and how far
-    their own best turns spread; None if too few craters are lit."""
-    from scipy import ndimage as nd
-
-    cx, cy, r = p.circle
-    k = max(1.0, r / 1600)  # work with the Moon about 1600 px in radius
-    img = np.sqrt(p.lum[:: round(k), :: round(k)]) if k >= 1.5 else np.sqrt(p.lum)
-    k = round(k) if k >= 1.5 else 1.0
-    cov = p.covered[:: int(k), :: int(k)]
-    g = nd.gaussian_filter(img, 1.5)
-    edge = np.hypot(nd.sobel(g, 0), nd.sobel(g, 1))
-    c = np.array([cx, cy]) / k
-    rk = r / k
-    obs, sun = p.face.observer, p.face.sun
-    right, up = screen_basis(obs)
-    phi = math.radians(p.north)
-
-    def sel(lat, lon):
-        la, lo = math.radians(lat), math.radians(lon)
-        return np.array([math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la)])
-
-    def to_image(v):  # rows of Moon-frame vectors -> image pixels, as project() maps them
-        q = nearness(v @ obs, p.face.distance)
-        sx, sy = q * (v @ right), q * (v @ up)
-        return np.stack([c[0] + rk * (sx * math.cos(phi) + sy * math.sin(phi)),
-                         c[1] + rk * (sx * math.sin(phi) - sy * math.cos(phi))], axis=1)
-
-    rims = {}
-    for name, lat, lon, km in CRATERS:
-        v = sel(lat, lon)
-        if v @ obs < 0.35 or not 3 < math.degrees(math.asin(np.clip(v @ sun, -1, 1))) < 75:
-            continue  # near the limb, or unlit
-        a = km / 2 / MOON_KM
-        e1 = np.cross([0, 0, 1.0], v)
-        e1 /= np.linalg.norm(e1)
-        e2 = np.cross(v, e1)
-        t = np.linspace(0, 2 * math.pi, 72, endpoint=False)[:, None]
-        pts = to_image(math.cos(a) * v + math.sin(a) * (np.cos(t) * e1 + np.sin(t) * e2))
-        x, y = np.round(pts).astype(int).T
-        if not ((x >= 0) & (y >= 0) & (x < cov.shape[1]) & (y < cov.shape[0])).all() or not cov[y, x].all():
-            continue
-        if 2 * a * rk < 8:
-            continue  # too small to see here
-        rims[name] = pts
-    if len(rims) < 6:
-        return None
-
-    def score(turn, tx, ty, names):
-        th = math.radians(turn)
-        rot = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
-        return np.array([nd.map_coordinates(edge, ((rims[n] - c) @ rot.T + c + (tx, ty))[:, ::-1].T, order=1).mean()
-                         for n in names])
-
-    names = list(rims)
-    best = (-1.0, 0.0, 0.0, 0.0)
-    for turn in np.arange(-2.0, 2.01, 0.1):
-        for tx in range(-6, 7, 2):
-            for ty in range(-6, 7, 2):
-                s = score(turn, tx, ty, names).sum()
-                best = max(best, (s, turn, tx, ty))
-    _, t0, x0, y0 = best
-    for turn in np.arange(t0 - 0.1, t0 + 0.101, 0.025):
-        for tx in np.arange(x0 - 2, x0 + 2.01, 0.5):
-            for ty in np.arange(y0 - 2, y0 + 2.01, 0.5):
-                s = score(turn, tx, ty, names).sum()
-                best = max(best, (s, turn, tx, ty))
-    _, turn, tx, ty = best
-    own = [max(np.arange(-2.0, 2.01, 0.1), key=lambda t, n=n: score(t, tx, ty, [n])[0]) for n in names]
-    spread = float(np.median(np.abs(np.array(own) - turn)))
-    return {"turn": float(turn), "shift": (float(tx * k), float(ty * k)), "craters": len(names), "spread": spread}
-
-
-def by_crater_rims(p: Piece) -> None:
-    """Turns and moves the piece to where the known craters' rims say."""
-    f = crater_rims(p)
+def by_rims(p: Piece) -> bool:
+    """Turns, scales and moves the piece to where the rims of the known
+    craters say (moon_place.py): by itself, with no map and no other piece.
+    True if each crater's own place was fitted; a piece with too few for
+    that is turned and moved by them all together, and keeps the limb's size."""
+    f = moon_place.fit(p.lum, p.covered, p.circle, p.north, p.face.observer, p.face.sun, p.face.distance)
     if not f:
-        print(f"{p.id}: too few known craters lit to check its turn")
-        return
-    if f["spread"] > 0.4 or abs(f["turn"]) > 1.9:
-        print(f"{p.id}: crater rims disagree (turn {f['turn']:+.2f}°, spread {f['spread']:.2f}°); left as it was")
-        return
-    cx, cy, r = p.circle
-    p.circle = (cx + f["shift"][0], cy + f["shift"][1], r)
+        print(f"{p.id}: not placed by the craters' rims")
+        return False
+    r = p.circle[2]
+    if abs(f["circle"][2] / r - 1) > 0.02 or f.get("left_px", 0) > 2.5:
+        print(f"{p.id}: the craters' rims disagree (size ×{f['circle'][2] / r:.4f}, {f.get('left_px')} px left over); left as it was")
+        return False
+    p.circle = f["circle"]
     p.north += f["turn"]
-    p.north_how += (f", then {f['turn']:+.2f}° and {math.hypot(*f['shift']):.0f} px by {f['craters']} known "
-                    f"craters' rims (spread {f['spread']:.2f}°)")
+    if f["how"] == "each crater":
+        p.placed = {"by": "craters", "craters": f["craters"], "left_px": f["left_px"], "error": f["error"]}
+        p.north_how = (f"the rims of {f['craters']} known craters (typically {f['left_px']:.1f} px left over, "
+                       f"of a 1600 px radius)")
+    else:
+        p.placed = {"by": "craters together", "craters": f["craters"], "halves_differ_deg": f["halves_differ"]}
+        p.north_how = f"the rims of {f['craters']} known craters taken together, at the limb's size"
+    print(f"{p.id}: placed by {p.north_how}; turned {f['turn']:+.2f}°")
+    return f["how"] == "each crater"
 
 
 def map_offset(p: Piece, tool: tuple[str, str]) -> dict | None:
@@ -522,7 +443,6 @@ def map_offset(p: Piece, tool: tuple[str, str]) -> dict | None:
     img = img * (255 / max(float(np.percentile(img[cov], 99.5)), 1e-6))
     a, b = detail(img), detail(render)
     half, reach, found = 64, 16, []
-    phi = math.radians(p.north)
     for y in range(half + reach, h - half - reach, 48):
         for x in range(half + reach, w - half - reach, 48):
             area = np.s_[y - half - reach:y + half + reach, x - half - reach:x + half + reach]
@@ -577,6 +497,7 @@ def by_map(p: Piece, tool: tuple[str, str] | None) -> bool:
     how = (f"set on the Moon's measured heights at {m['places']} places: turned {m['turn']:+.2f}°, size ×{m['scale']:.4f}, "
            f"moved {math.hypot(*m['shift']):.1f} px; typically {m['left']:.1f} px left over (of a 1600 px radius)")
     p.north_how += "; then " + how
+    p.placed = {**(p.placed or {}), "map": {"places": m["places"], "left_px": round(m["left"], 2)}}
     print(f"{p.id}: {how} (was {m['before']:.1f})")
     return True
 
@@ -980,22 +901,23 @@ def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
 
 def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = None) -> list[Piece]:
     """Lines every piece up with the others; returns those placed."""
-    # Every piece is matched, crater by crater, to pieces already placed,
-    # starting from the anchor: the mosaic whose turn the bright limb
-    # measured, most lit. Each is tried against the placed pieces nearest
-    # it in the Sun's colongitude (alike in lighting), and the best match
-    # wins. A piece nothing matches is left out, and so is one the craters
-    # would move implausibly far from where the ephemeris put it.
-    measured = [p for p in ok if "bright limb" in p.north_how]
-    if not measured:
-        sys.exit("No piece's turn could be measured from its bright limb: nothing to anchor the others.")
-    anchor = max(measured, key=lambda p: (p.kind == "mosaic", p.blend, p.face.lit_percent))
-    by_crater_rims(anchor)
-    by_map(anchor, tool)
-    project(anchor, R, size)
-    anchor.north_how += "; the anchor"
-    print(f"{anchor.id}: {anchor.north_how}")
-    placed, waiting = [anchor], [p for p in ok if p is not anchor]
+    # Each is placed by itself, by the rims of known craters. One with too
+    # few (a thin crescent, a small picture) or a loose limb (a partial
+    # mosaic) is matched, crater by crater, to pieces already placed: the
+    # nearest to it in the Sun's colongitude (alike in lighting) are tried,
+    # and the best match wins. One nothing matches stands where its few
+    # craters put it, or is left out; so is one the matching would move
+    # implausibly far from where the ephemeris put it.
+    placed = [p for p in ok if by_rims(p)]
+    if not placed:
+        sys.exit("No piece could be placed by its craters: nothing to line the others up with.")
+    for p in placed:
+        if p.kind == "mosaic":
+            by_map(p, tool)
+        project(p, R, size)
+    alone, waiting = list(placed), [p for p in ok if p not in placed]
+    for p in waiting:
+        project(p, R, size)
     implausible = {}
 
     def colong_gap(a, b):
@@ -1019,6 +941,7 @@ def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = Non
                 continue
             m, q = best
             p.north_how = described(q, m)
+            p.placed = {"by": "another picture", "craters": m["craters"]}
             waiting.remove(p)
             if settle(p, q, m, R, size) is None:
                 print(f"{p.id}: left out (matching to {q.id} didn't settle)")
@@ -1028,12 +951,15 @@ def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = Non
             progress = True
             if p.kind == "mosaic":
                 check_parts(p, placed, R, size, near)
-    if anchor.kind == "mosaic":
-        check_parts(anchor, placed, R, size, near)
-    for p in placed:  # each mosaic set on the map itself, so errors don't add up along the chain
-        if p is not anchor and p.kind == "mosaic" and by_map(p, tool):
-            project(p, R, size)
+            if p.kind == "mosaic" and by_map(p, tool):
+                project(p, R, size)
+    for p in alone:
+        if p.kind == "mosaic":
+            check_parts(p, placed, R, size, near)
     for p in waiting:
+        if p.placed:
+            placed.append(p)
+            continue
         why = f"the craters would move it implausibly: {implausible[p.id]}" if p.id in implausible \
             else "no piece's craters matched it"
         print(f"{p.id}: left out ({why})")
@@ -1044,20 +970,25 @@ def selenographic(p: Piece) -> dict:
     """Where the Moon lies in the piece's own image, for a lat/lon grid:
     the disc's centre and radius (pixels, origin top left), lunar north's
     angle from up (counterclockwise positive), the sub-Earth point, and how
-    far away we were (distance_radii: see nearness())."""
+    far away we were (distance_radii: see nearness()). The fields are a
+    contract with lunar-observer: docs/moon-coordinates.md there."""
     cx, cy, r = p.circle
     lon, lat = p.face.libration
-    d = {"cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
+    d = {"format": 1, **({"width": p.size[0], "height": p.size[1]} if p.size else {}),
+         "cx": round(cx, 1), "cy": round(cy, 1), "r": round(r, 1),
          "north_deg": round((-p.north + 180) % 360 - 180, 2),
          # Where lunar north would point with the zenith up (the ephemeris):
          # north_deg minus this is how far the image is turned from zenith up.
          "zenith_up_north_deg": round((-p.face.north_from_zenith + 180) % 360 - 180, 2),
-         "sub_earth_lat": round(lat, 3), "sub_earth_lon": round(lon, 3), "distance_radii": round(p.face.distance, 1),
+         "sub_earth_lat": round(lat, 4), "sub_earth_lon": round(lon, 4), "distance_radii": round(p.face.distance, 3),
          "sub_solar_lat": round(p.face.sub_solar[1], 3), "sub_solar_lon": round(p.face.sub_solar[0], 3),
          "mirrored": False,
          "utc": p.time.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-         "source": ("the ephemeris (IAU 2009 rotation, seen from the site) and the limb's circle, then lined up "
-                    "crater by crater with the other Moon images by moon_composite.py: " + p.north_how)}
+         "method": {"craters": "craters", "craters together": "craters-together", "another picture": "matched"}.get(
+             (p.placed or {}).get("by"), "limb") + ("+map" if (p.placed or {}).get("map") else ""),
+         "placed": p.placed,
+         "source": ("the ephemeris (IAU 2009 rotation, seen from the site) and the limb's circle, "
+                    "then, by moon_composite.py: " + p.north_how)}
     if p.notes:
         d["note"] = "this holds for the mosaic's main part, not for " + "; ".join(p.notes)
     return d
@@ -1127,6 +1058,41 @@ def companions(p: Piece, d: dict, data: Path, out: Path, tool: tuple[str, str] |
     return {k: os.path.relpath(v, base) for k, v in files.items()}
 
 
+def embed(jpeg: Path, d: dict) -> None:
+    """The coordinates put in the picture's JPEG too, if it is the same size."""
+    from PIL import Image
+
+    if not jpeg.exists():
+        return
+    if Image.open(jpeg).size != (d["width"], d["height"]):
+        print(f"{jpeg.name}: not the size of its TIFF; coordinates not put in it")
+        return
+    try:
+        moon_xmp.embed(jpeg, d)
+    except ValueError as e:
+        print(f"Coordinates not put in the JPEG: {e}")
+
+
+def place_run(src: Path, run: dict) -> dict | None:
+    """One mosaic's coordinates by itself, as moon_finish.py wants them when
+    it is first made: None if its craters can't place it."""
+    if not run.get("first_tile"):
+        return None
+    mid = run["first_tile"] + (run["last_tile"] - run["first_tile"]) / 2
+    p = Piece(src.parent.name, "mosaic", src, "", mid)
+    p.face = facing(mid)
+    if not p.face:
+        return None
+    load(p)
+    try:
+        orient(p)
+    except ValueError as e:
+        print(e)
+        return None
+    by_rims(p)
+    return selenographic(p) if p.placed else None
+
+
 def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_companions: bool = True,
                         redo: bool = False) -> None:
     """Each mosaic's in its run's processing/finish.json; the DWARF
@@ -1149,6 +1115,7 @@ def write_selenographic(pieces: list[Piece], data: Path, out: Path, with_compani
             c = before.get(key, {}).get("companions")
         if p.kind == "mosaic":
             mf.note_finish(p.source.parent, selenographic=d, companions=c)
+            embed(p.source.with_suffix(".jpg"), d)
         else:
             dwarf[key] = {"image": p.source.name, **d, **({"companions": c} if c else {})}
     sj.write_text(json.dumps(
@@ -1191,9 +1158,6 @@ def main() -> None:
     for p in placed:
         for n in p.notes:
             print(f"{p.id}: {n}")
-        if (f := crater_rims(p)):  # a check, after the matching: each should now sit on the known craters
-            print(f"{p.id}: known craters' rims say {f['turn']:+.2f}°, {math.hypot(*f['shift']):.1f} px "
-                  f"({f['craters']} craters, spread {f['spread']:.2f}°)")
     ok = placed
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
     out = data / "Composite"

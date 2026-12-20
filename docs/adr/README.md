@@ -30,3 +30,4 @@ Each ADR records one decision, why it was made, and what it costs. To change a d
 | [0024](0024-moon-stitcher.md) | Our own stitcher for the Moon mosaics | Accepted |
 | [0025](0025-moon-finisher.md) | Finishing the Moon mosaics in Rust | Accepted |
 | [0026](0026-sharpness-in-the-field.md) | A sharpness figure from the capture itself | Accepted |
+| [0027](0027-moon-coordinates.md) | Placing a mosaic on the Moon by its craters | Accepted |
