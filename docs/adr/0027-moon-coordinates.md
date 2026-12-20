@@ -45,5 +45,5 @@ Real DWARF pictures (320 px) at 14% and 21% lit were placed, and agree with the 
 
 ## Limits
 
-- 2026-11-19 21:23, with gaps and a misplaced part, isn't placed: its limb comes out 28% small.
+- 2026-11-19 21:23 is two groups of tiles, stitched 0.6° askew of each other, and its limb comes out up to 28% small. Its craters alone don't place it. `moon_composite.py` tries where the map confirmed it before, then each match to another picture, until the map confirms one, and leaves out the misplaced group. A group is checked against a full mosaic where one shows it; a DWARF picture is too coarse to show it a few pixels out.
 - The Rust port waits for the processing in the app, which will need the libration from its ephemeris.

@@ -873,11 +873,11 @@ def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
     cut = np.zeros(p.lum.shape, bool)
     for n, small in enumerate(parts):
         view = types.SimpleNamespace(canvas=p.canvas, valid=full_size(small, size) & p.valid)
-        best = None
-        for q in others:
-            m = match(view, q, size)
-            if plausible(m) and (best is None or m["craters"] > best[0]["craters"]):
-                best = (m, q)
+        # The finest picture that shows it: a DWARF frame of the same night
+        # matches more craters than another night's mosaic, but is too coarse
+        # to show a part a few pixels out.
+        found = [(m, q) for q in others if plausible(m := match(view, q, size))]
+        best = max(found, key=lambda f: (f[1].kind == "mosaic", f[0]["craters"]), default=None)
         share = small.sum() * 16 / (math.pi * R * R)
         # Where the whole put it, as near as the other image can tell: a
         # DWARF frame, enlarged about 5×, places it to a few pixels.
@@ -897,6 +897,56 @@ def check_parts(p: Piece, placed: list[Piece], R: int, size: int, near) -> None:
     if cut.any():
         p.covered = p.covered & ~cut
         project(p, R, size)
+
+
+def measured_before(p: Piece) -> dict | None:
+    """The mosaic's coordinates from an earlier run, if the map confirmed
+    them and the picture is the same size (a fresh stitch drops them)."""
+    if p.kind != "mosaic" or not (fj := p.source.parent / "processing" / "finish.json").exists():
+        return None
+    d = json.loads(fj.read_text()).get("selenographic") or {}
+    return d if str(d.get("method", "")).endswith("+map") and (d["width"], d["height"]) == p.size else None
+
+
+def settle_best(p: Piece, before: dict | None, starts: list, placed: list[Piece], R: int, size: int, near, tool) -> bool:
+    """Places a piece by matching. A mosaic stitched askew can match one
+    picture by one of its parts and another by another, so where it lay
+    before, and then each match, is tried until the map confirms one; with
+    none confirmed, the first that settled stands. True if any did."""
+    KEPT = ("circle", "north", "north_how", "placed", "covered")
+    first = {k: getattr(p, k) for k in KEPT}
+    fallback = None
+    for start in ([before] if before else []) + starts:
+        for k, v in first.items():
+            setattr(p, k, v)
+        p.notes = []
+        if start is before:
+            p.circle, p.north = (before["cx"], before["cy"], before["r"]), -before["north_deg"]
+            p.north_how = "where an earlier run placed it"
+            p.placed = {k: v for k, v in (before.get("placed") or {}).items() if k != "map"}
+            project(p, R, size)
+        else:
+            craters, m, q = start
+            project(p, R, size)
+            p.north_how = described(q, m)
+            p.placed = {"by": "another picture", "craters": craters}
+            if settle(p, q, m, R, size) is None:
+                continue
+        if p.kind != "mosaic":
+            return True
+        check_parts(p, placed, R, size, near)
+        if by_map(p, tool):
+            project(p, R, size)
+            return True
+        if fallback is None and start is not before:
+            fallback = {k: getattr(p, k) for k in KEPT}, p.notes
+    if fallback is None:
+        return False
+    for k, v in fallback[0].items():
+        setattr(p, k, v)
+    p.notes = fallback[1]
+    project(p, R, size)
+    return True
 
 
 def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = None) -> list[Piece]:
@@ -930,29 +980,25 @@ def place(ok: list[Piece], R: int, size: int, tool: tuple[str, str] | None = Non
     while waiting and progress:
         progress = False
         for p in sorted(waiting, key=lambda p: min(colong_gap(p, q) for q in placed)):
-            best = None
+            starts = []  # (craters, match, piece), the best first
             for q in near(p, placed)[:4]:
                 m = match(p, q, size)
                 if m and m["craters"] >= MIN_CRATERS and not plausible(m):
                     implausible[p.id] = described(q, m)
-                elif plausible(m) and (best is None or m["craters"] > best[0]["craters"]):
-                    best = (m, q)
-            if not best:
+                elif plausible(m):
+                    starts.append((m["craters"], m, q))
+            starts.sort(key=lambda c: -c[0])
+            before = measured_before(p)
+            if not starts and not before:
                 continue
-            m, q = best
-            p.north_how = described(q, m)
-            p.placed = {"by": "another picture", "craters": m["craters"]}
             waiting.remove(p)
-            if settle(p, q, m, R, size) is None:
-                print(f"{p.id}: left out (matching to {q.id} didn't settle)")
+            if not settle_best(p, before, starts, placed, R, size, near, tool):
+                print(f"{p.id}: left out (matching to {starts[0][2].id} didn't settle)" if starts
+                      else f"{p.id}: left out (its earlier placement isn't confirmed)")
                 continue
             print(f"{p.id}: {p.north_how}")
             placed.append(p)
             progress = True
-            if p.kind == "mosaic":
-                check_parts(p, placed, R, size, near)
-            if p.kind == "mosaic" and by_map(p, tool):
-                project(p, R, size)
     for p in alone:
         if p.kind == "mosaic":
             check_parts(p, placed, R, size, near)
