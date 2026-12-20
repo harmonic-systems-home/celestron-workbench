@@ -17,7 +17,8 @@ struct Args {
     /// Choose the sharpest frames once for the whole picture.
     #[arg(long)]
     no_local_choice: bool,
-    /// Writes how well two halves of the frames agree here, as JSON.
+    /// Writes how well two halves of the frames agree here, as JSON, and how
+    /// many frames were stacked.
     #[arg(long)]
     detail: Option<PathBuf>,
 }
@@ -36,7 +37,11 @@ fn main() -> Result<()> {
     );
     tiff_out::write(&a.out, &s)?;
     if let Some(p) = &a.detail {
-        std::fs::write(p, serde_json::to_string(&s.detail)? + "\n")?;
+        let mut d = serde_json::to_value(&s.detail)?;
+        d["frames"] = serde_json::json!({
+            "used": s.used, "count": ser.count, "rejected": s.rejected,
+        });
+        std::fs::write(p, d.to_string() + "\n")?;
     }
     println!(
         "{} of {} frames{}{}; local shifts {:.2} px rms",

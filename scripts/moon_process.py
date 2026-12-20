@@ -279,6 +279,14 @@ def rust_stack(ser: Path, out: Path, share: float = 0.25) -> bool:
     return r.returncode == 0
 
 
+def frames_stacked(tile: int, out: Path) -> dict | None:
+    """How many of a tile's frames the Rust stacker used, as it wrote beside
+    the stacked tile; None for a tile stacked before it did (2026-12-20)."""
+    p = out.with_suffix(".json")
+    f = json.loads(p.read_text()).get("frames") if p.exists() else None
+    return {"tile": tile, **f} if f else None
+
+
 # Placement from the images ---------------------------------------------------
 
 
@@ -1129,6 +1137,7 @@ def main() -> None:
         if not stacked_it:
             if stacker != "quick":
                 quick.append(tile["id"])
+            out.with_suffix(".json").unlink(missing_ok=True)  # an earlier stack's
             tifffile.imwrite(out, quick_stack(ser, tile["share"]), compression="lzw")
         stacked.append((tile, out))
         print(f"\r  stacked {n}/{len(tiles)}", end="", flush=True)
@@ -1137,6 +1146,8 @@ def main() -> None:
         ids = ", ".join(str(i) for i in quick)
         print(f"  {how[0].upper()}{how[1:]} couldn't stack tiles {ids} (PSS: too little to align on); quick-stacked those.")
     REPORT.update(tiles_stacked=len(tiles), tiles_planned=len(plan["tiles"]), stacker=how, quick_stacked=quick)
+    counts = [frames_stacked(t["id"], p) for t, p in stacked] if stacker == "rust" else []
+    REPORT.update(frames_stacked=[c for c in counts if c])
 
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     if args.stitcher == "rust":

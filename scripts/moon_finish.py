@@ -685,6 +685,53 @@ def coordinates(src: Path, run: dict) -> None:
             return  # it was up already
 
 
+def capture_details(folder: Path, run: dict, equipment: dict) -> dict:
+    """How the mosaic was captured, for its JPEG and finish.json's "capture":
+    only what is known. Where tiles can differ, [lowest, highest]."""
+    sj = folder / "processing" / "stitch.json"
+    stitch = json.loads(sj.read_text()) if sj.exists() else {}
+    done = [t for t in run.get("_tiles", {}).values() if t.get("state") == "done"]
+
+    def span(values) -> list | None:
+        return [min(values), max(values)] if values and None not in values else None
+
+    def same(v) -> list | None:
+        return None if v is None else [v, v]
+
+    scope = equipment.get("telescope", {})
+    exposure = span([t.get("exposureUs") for t in done])
+    stacked = stitch.get("frames_stacked") or []
+    d = {
+        "camera": run.get("camera"), "telescope": scope.get("name"), "aperture_mm": scope.get("aperture_mm"),
+        "focal_length_mm": scope.get("focal_length_mm"),
+        "exposure_ms": [x / 1000 for x in exposure] if exposure else same(run.get("exposure_ms")),
+        "gain": span([t.get("gain") for t in done]) or same(run.get("gain")),
+        "tiles": stitch.get("tiles_stacked"),
+        # Before 2026-12-02 the app saved every frame it recorded.
+        "frames_recorded": span([t.get("captured", t.get("frames")) for t in done]),
+        "frames_saved": span([t.get("frames") for t in done]),
+        # Only when the stacker's own count is there for every tile.
+        "frames_stacked": span([s["used"] for s in stacked]) if stacked and len(stacked) == stitch.get("tiles_stacked") else None,
+        "stacker": stitch.get("stacker"), "stitcher": stitch.get("stitcher", "Hugin") if stitch else None,
+    }
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def say_capture(folder: Path, run: dict, equipment: dict, jpeg: Path | None) -> None:
+    if run.get("simulated") or not run.get("_tiles"):
+        return
+    import moon_xmp
+
+    d = capture_details(folder, run, equipment)
+    note_finish(folder, capture=d)
+    if jpeg:
+        try:
+            moon_xmp.embed(jpeg, capture=d)
+            moon_xmp.embed_exif(jpeg, d)
+        except ValueError as e:
+            print(f"Capture details not put in the JPEG: {e}")
+
+
 def put_in_jpeg(jpeg: Path, fin: dict) -> None:
     if d := fin.get("selenographic"):
         import moon_composite as mc
@@ -1335,6 +1382,7 @@ def finish(folder: Path, write_log: bool, finisher: str = "python") -> None:
         e = json.loads(path.read_text())
         entry, issues = e["runs"].get(base_name(folder), {}), e.get("issues", {})
         run.setdefault("_moon", None)
+    say_capture(folder, run, equipment, jpeg)
     report(folder, run, entry, issues, equipment, jpeg)
 
 
