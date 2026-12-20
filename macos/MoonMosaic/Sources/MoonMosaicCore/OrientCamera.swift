@@ -3,14 +3,15 @@ import Foundation
 /// Orient Camera (ADR 0022 amendment 7): how the camera sees the sky, from
 /// the Moon's own motion. Needs no Here and no focal length.
 /// 1. **Drift.** From the Moon held by tracking, tracking pauses and frames
-///    follow its drift: roughly the scale, and the camera's turn.
+///    follow its drift: the scale, and the camera's turn.
 /// 2. **Back.** A goto to where the scope was against the Moon (Undo's move),
-///    and tracking again; a hold measures how the image drifts while tracking.
+///    and tracking again; a hold measures how the image drifts while
+///    tracking, which corrects the turn (a mount not level).
 /// 3. **One goto across the drift**, a third of the frame, by the motor
-///    controllers' gotos: the encoders measure it exactly, so its image shift
-///    gives the scale and the turn. The image moves one way if the camera
-///    sees the sky directly and the other way if it is mirrored (a star
-///    diagonal): with the drift's way, that settles mirroring.
+///    controllers' gotos. The image moves one way if the camera sees the sky
+///    directly and the other way if it is mirrored (a star diagonal): with
+///    the drift's way, that settles mirroring. Its own scale and turn, from
+///    the encoders, only check the drift's: gear slack gets into them.
 /// 4. **Back again**, and tracking on.
 extension MosaicSession {
     public struct Orientation: Sendable {
@@ -30,6 +31,39 @@ extension MosaicSession {
         let ob = offset(of: b.1, at: b.0)
         let alt = Self.moonAxes(at: b.0, settings.site).alt
         return SkyOffset(x: wrap180(ob.az - oa.az) * cos(alt * .pi / 180) * 3600, y: wrap180(ob.alt - oa.alt) * 3600)
+    }
+
+    /// The drift's image motion with the hold's correction in its direction
+    /// only. The Moon's real speed across the sky is known whatever the mount
+    /// does, and a mount not level turns the model's motion without changing
+    /// its length: so the length stays as measured with the mount stopped,
+    /// and what the hold puts along the drift (gear slack, a slow creep) is
+    /// left out. On the nights of 2026-12-15 to 12-19 the uncorrected length
+    /// gave 0.585–0.592″/px each time; corrected, 0.578–0.605.
+    static func turned(_ raw: PixelOffset, toward corrected: PixelOffset) -> PixelOffset {
+        let n = hypot(corrected.x, corrected.y)
+        guard n > 0 else { return raw }
+        let k = hypot(raw.x, raw.y) / n
+        return PixelOffset(x: corrected.x * k, y: corrected.y * k)
+    }
+
+    /// Which of the drift's steps agree with the rest: the mount is stopped,
+    /// so every step moves the image alike for its length. One matched to the
+    /// wrong detail would go straight into the scale (the simulator,
+    /// 2026-12-20: a few of 21 put it 20% off). Within 12% of the median:
+    /// on 2026-12-19 the first steps, the tube still settling, were 8% off.
+    static func agreeing(_ steps: [(sky: SkyOffset, px: PixelOffset)]) -> [Bool] {
+        // Pixels along and across the step's own way on the sky, per ″.
+        let z = steps.map { s -> (x: Double, y: Double) in
+            let n = max(s.sky.x * s.sky.x + s.sky.y * s.sky.y, 1e-9)
+            return (
+                (s.px.x * s.sky.x + s.px.y * s.sky.y) / n, (s.px.y * s.sky.x - s.px.x * s.sky.y) / n
+            )
+        }
+        guard z.count >= 3 else { return z.map { _ in true } }
+        let x = z.map(\.x).sorted()[z.count / 2]
+        let y = z.map(\.y).sorted()[z.count / 2]
+        return z.map { hypot($0.x - x, $0.y - y) <= 0.12 * hypot(x, y) }
     }
 
     /// Frame pairs across Orient Camera's goto, averaged for the seeing.
@@ -102,6 +136,29 @@ extension MosaicSession {
             try await Task.sleep(for: .milliseconds(max(1000, Int(settings.settleSeconds * 2000))))
         }
 
+        /// Waits, tracking, until the image moves only as it did in the hold.
+        /// After a fast goto the tube can lie across the gears' slack; it
+        /// then stands still while the motor takes the slack up, and the
+        /// image runs at the tracking rate (2026-12-19: ~10″/s, for 4 s or
+        /// more). At most 12 s: an axis hardly tracking never takes it up.
+        func slackTakenUp(drift v: PixelOffset, arcsecPerPixel: Double) async throws {
+            let began = Date()
+            var steady = 0
+            var a = try await grabFrame()
+            while steady < 2, Date().timeIntervalSince(began) < 12 {
+                try await Task.sleep(for: .seconds(1))
+                let b = try await grabFrame()
+                let dt = b.time.timeIntervalSince(a.time)
+                let sh = Registration.shift(from: a, to: b)
+                if dt > 0, sh.peak > 0.05 {
+                    // A frame's seeing is ~1″, a pair's ~1.5″.
+                    let speed = hypot(sh.dx / dt - v.x, sh.dy / dt - v.y) * arcsecPerPixel
+                    steady = speed < 4 ? steady + 1 : 0
+                }
+                a = b
+            }
+        }
+
         // The drift needs Moon detail to follow: refuse at once, without
         // moving, when the frame holds only an edge of it (2026-11-22, the
         // simulator: 1% lit, three attempts failed with nothing matched).
@@ -171,6 +228,7 @@ extension MosaicSession {
             let minLag = max(1, Int((40 / max(perStep, 1)).rounded(.up)))
             let maxLag = max(1, Int(0.33 * short / max(perStep, 1)))
             let lag = max(1, min(max(minLag, drift.count / 2), maxLag, drift.count - 1))
+            var steps: [(sky: SkyOffset, px: PixelOffset, seconds: Double)] = []
             for i in 0..<max(0, drift.count - lag) {
                 let (a, b) = (drift[i], drift[i + lag])
                 let sky = skyChange(from: a.1, to: b.1)
@@ -178,12 +236,14 @@ extension MosaicSession {
                 let r = Registration.shift(from: a.0, to: b.0, minShift: max(6, 0.4 * expected))
                 let ok = r.peak > 0.05
                 records.append(["sky": [sky.x, sky.y], "shift": [r.dx, r.dy, r.peak], "used": ok, "lag": lag])
-                if ok {
-                    dSky = SkyOffset(x: dSky.x + sky.x, y: dSky.y + sky.y)
-                    dPx = PixelOffset(x: dPx.x + r.dx, y: dPx.y + r.dy)
-                    pairSeconds += b.1.0.timeIntervalSince(a.1.0)
-                    used += 1
-                }
+                if ok { steps.append((sky, PixelOffset(x: r.dx, y: r.dy), b.1.0.timeIntervalSince(a.1.0))) }
+            }
+            let agree = Self.agreeing(steps.map { ($0.sky, $0.px) })
+            for s in zip(steps, agree).filter(\.1).map(\.0) {
+                dSky = SkyOffset(x: dSky.x + s.sky.x, y: dSky.y + s.sky.y)
+                dPx = PixelOffset(x: dPx.x + s.px.x, y: dPx.y + s.px.y)
+                pairSeconds += s.seconds
+                used += 1
             }
             // 2. Back, tracking, to the drift frame with the most detail both
             // ways: the hold next watches one patch, and a bland mare (or
@@ -230,6 +290,7 @@ extension MosaicSession {
             }
             let mu = firstGuess().image(for: hold.u)
             dPx = PixelOffset(x: dPx.x + mu.x * pairSeconds, y: dPx.y + mu.y * pairSeconds)
+            dPx = Self.turned(rawPx, toward: dPx)
             let scale = hypot(dSky.x, dSky.y) / hypot(dPx.x, dPx.y)
             // The two maps the drift allows: a turn and a scale, seen directly
             // or mirrored (reflected across the image's x axis, then turned).
@@ -252,14 +313,13 @@ extension MosaicSession {
             // motor controllers' fast gotos: the encoders measure it to a
             // unit (0.08″), and it starts and ends with each axis turning
             // the way it tracks, the gears' slack taken up the same way, so
-            // the tube moved as they did. Its image shift gives the scale
-            // and the turn; the drift's way tells mirrored from direct.
-            // (Until 2026-11-24 the scale was the drift's: its length on
-            // the sky is the model's Moon motion less the hold's slide, and
-            // their error went straight into it. On the scope, 0.293″/px,
-            // where the stitched images said 0.278, 5% off; and a rate
-            // nudge's size couldn't be trusted at all: anti-backlash.)
-            onEvent(.detail("One goto across the drift, for the scale and to tell mirrored from direct"))
+            // the tube moves nearly as they did. Its image shift tells
+            // mirrored from direct, and checks the drift's scale and turn.
+            // (From 2026-11-24 to 12-19 the scale and turn were the goto's.
+            // On 12-19 the tube ended 44″ from where the altitude encoder
+            // said, the gears' slack: 0.672″/px and 93°, where the tiles
+            // showed 0.584″ and 102°. See `turned` for the drift's.)
+            onEvent(.detail("One goto across the drift, to tell mirrored from direct and check the scale"))
             // A third of the frame, or less if the frame matching's square
             // (a power of two, of the frame binned 2×2, at most 512) would
             // hold too little of both frames: about 300 px on the ASI662's
@@ -298,6 +358,7 @@ extension MosaicSession {
             try trackMoon()
             // The tube's ringing after the goto (see `back`).
             try await Task.sleep(for: .milliseconds(max(1000, Int(settings.settleSeconds * 2000))))
+            try await slackTakenUp(drift: hold.v, arcsecPerPixel: scale)
             let after = try await frames()
             keep([("\(stamp)-o\(attempt)-nudge-0", before[0].0), ("\(stamp)-o\(attempt)-nudge-1", after[0].0)], in: "orient")
             // Each pair less the hold's drift over the time between: the
@@ -348,31 +409,30 @@ extension MosaicSession {
             let (aD, aM) = (angle(direct), angle(mirrored))
             let bestAngle = min(aD, aM)
             let drifts = aM < aD ? mirrored : direct
-            // The map itself from the goto alone, mirrored as the drift's
-            // (by its determinant, like `direct` and `mirrored`): its scale
-            // and turn.
+            // The goto's own map, mirrored as the drift's (by its
+            // determinant, like `direct` and `mirrored`): the check.
             let shiftPx = PixelOffset(x: shift.dx, y: shift.dy)
-            let m = [false, true].map { similarity(nSky, shiftPx, mirrored: $0) }
+            let g = [false, true].map { similarity(nSky, shiftPx, mirrored: $0) }
                 .first { $0.mirrored == drifts.mirrored } ?? drifts
-            let turnDiff = wrap180(m.rotationDeg - drifts.rotationDeg)
-            let ratio = scale / m.arcsecPerPixel
+            let turnDiff = wrap180(g.rotationDeg - drifts.rotationDeg)
+            let ratio = scale / g.arcsecPerPixel
             why = String(
                 format: "drift %d steps, %.0f″ → %.0f px (%.4f″/px, turned %.1f°); goto (%.0f″, %.0f″) → (%.0f, %.0f) px, match %.2f (%.4f″/px, turned %.1f°); angle %.0f° direct, %.0f° mirrored",
                 used, n, hypot(dPx.x, dPx.y), scale, drifts.rotationDeg, nSky.x, nSky.y, shift.dx, shift.dy, shift.peak,
-                m.arcsecPerPixel, m.rotationDeg, aD, aM)
+                g.arcsecPerPixel, g.rotationDeg, aD, aM)
             why += String(
-                format: "; %.4f″/px before the hold's correction (%.2f, %.2f) px/s ± %.2f, %d frames", hypot(dSky.x, dSky.y) / hypot(rawPx.x, rawPx.y),
-                hold.v.x, hold.v.y, hold.sigma, hold.frames)
+                format: "; the hold (%.2f, %.2f) px/s ± %.2f, %d frames, over %.0f s", hold.v.x, hold.v.y, hold.sigma, hold.frames, pairSeconds)
             note(
                 "orient",
                 [
                     "time": stamp, "attempt": attempt, "drift": records, "scale": scale,
                     "nudge": [
                         "sky": [nSky.x, nSky.y], "encoders": [encoders.x, encoders.y],
-                        "shift": [shift.dx, shift.dy, shift.peak], "arcsecPerPixel": m.arcsecPerPixel,
-                        "rotationDeg": m.rotationDeg,
+                        "shift": [shift.dx, shift.dy, shift.peak], "arcsecPerPixel": g.arcsecPerPixel,
+                        "rotationDeg": g.rotationDeg,
                     ],
                     "driftRotationDeg": drifts.rotationDeg,
+                    "hold": ["image": [hold.v.x, hold.v.y], "encoders": [hold.u.x, hold.u.y], "seconds": pairSeconds],
                     "errorDirect": eD, "errorMirrored": eM, "guessArcsecPerPixel": guess,
                 ])
             // The goto's against the drift's: the drift is a few % off at
@@ -384,11 +444,10 @@ extension MosaicSession {
                 onEvent(.message("Orient camera attempt \(attempt) of 3 didn't settle (\(why)); trying again."))
                 continue
             }
-            // Good nights agree within 5% and 4°. On 2026-12-19 the goto said
-            // 0.672″/px and 93° where the tiles showed 0.584″ and 102° (the
-            // drift had 0.605″ and 102°), and the tiles were aimed 13% too
-            // far apart. So wide a gap is measured again; the last attempt
-            // takes it, with a warning.
+            // Good nights agree within 5% and 4°. A wider gap is measured
+            // again (2026-12-19, accepted: 13% and 9°, and the tiles were
+            // aimed too far apart); the last attempt takes the drift's, with
+            // a warning.
             if !(0.94...1.06).contains(ratio) || abs(turnDiff) > 5 {
                 guard attempt == 3 else {
                     onEvent(.message("Orient camera attempt \(attempt) of 3: the goto and the drift disagree (\(why)); trying again."))
@@ -399,6 +458,7 @@ extension MosaicSession {
                         "WARNING: the camera's scale and turn are uncertain (the goto and the drift disagree three times). Run Orient Camera again before Plan."
                     ))
             }
+            let m = drifts
             calibration = m
             // The slide, now the camera is known: u − M⁻¹·v.
             // Applied only when it's measured well: enough frames matched,
@@ -426,9 +486,9 @@ extension MosaicSession {
             onEvent(
                 .message(
                     String(
-                        format: "Camera oriented: %.4f″ per pixel (%+.0f%% against %.3f from the %.0f mm focal length; the drift's %+.1f%%), turned %.1f° (the drift's %+.1f°), %@. (%@)",
+                        format: "Camera oriented: %.4f″ per pixel (%+.0f%% against %.3f from the %.0f mm focal length; the goto's %+.1f%%), turned %.1f° (the goto's %+.1f°), %@. (%@)",
                         m.arcsecPerPixel, (m.arcsecPerPixel / guess - 1) * 100, guess, settings.focalLengthMm,
-                        (ratio - 1) * 100, m.rotationDeg, -turnDiff, m.mirrored ? "mirrored (a diagonal)" : "not mirrored", why)))
+                        (1 / ratio - 1) * 100, m.rotationDeg, turnDiff, m.mirrored ? "mirrored (a diagonal)" : "not mirrored", why)))
             if abs(m.arcsecPerPixel / guess - 1) > 0.25 {
                 onEvent(.message("The scale differs from the focal length's by more than 25%: a Barlow or reducer? If not, check the focal length in Settings."))
             }

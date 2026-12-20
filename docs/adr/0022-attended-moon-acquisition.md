@@ -569,6 +569,17 @@ Near full there is no terminator, and the bright limb's direction is undefined.
   and 10°. Go to Top and Go to Bottom now find their limb's sharp edge and log how
   far it is from the model's centre; together they log the Moon's diameter
   against the ephemeris's, a check on the encoders, the scale and the model.
+- **2026-12-20: the scale comes from the drift again, uncorrected.** On 2026-12-19
+  the tube ended the goto 44″ from where the altitude encoder said and closed the
+  gap at about the tracking rate (gear slack), so the goto gave 0.672″/px and 93°
+  where the tiles showed 0.584″ and 102°. Against the Moon's diameter in the finished
+  mosaics of five nights (2026-12-15 to 12-19), the goto's scale was 0.1–15% big,
+  the drift's with the hold's correction −0.9 to +3.8%, and the drift's without it
+  +0.3 to +1.7%. A mount not level turns the model's motion without changing
+  its length, so the hold's correction now turns the drift and leaves its length;
+  drift steps that disagree with the rest are left out. The goto settles mirroring
+  and checks the drift (6% and 5°, or it is measured again), after a wait for the
+  image to stop running against the encoders.
 
 ### Time budget
 
