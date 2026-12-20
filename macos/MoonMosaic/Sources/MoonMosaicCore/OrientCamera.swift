@@ -384,6 +384,21 @@ extension MosaicSession {
                 onEvent(.message("Orient camera attempt \(attempt) of 3 didn't settle (\(why)); trying again."))
                 continue
             }
+            // Good nights agree within 5% and 4°. On 2026-12-19 the goto said
+            // 0.672″/px and 93° where the tiles showed 0.584″ and 102° (the
+            // drift had 0.605″ and 102°), and the tiles were aimed 13% too
+            // far apart. So wide a gap is measured again; the last attempt
+            // takes it, with a warning.
+            if !(0.94...1.06).contains(ratio) || abs(turnDiff) > 5 {
+                guard attempt == 3 else {
+                    onEvent(.message("Orient camera attempt \(attempt) of 3: the goto and the drift disagree (\(why)); trying again."))
+                    continue
+                }
+                onEvent(
+                    .message(
+                        "WARNING: the camera's scale and turn are uncertain (the goto and the drift disagree three times). Run Orient Camera again before Plan."
+                    ))
+            }
             calibration = m
             // The slide, now the camera is known: u − M⁻¹·v.
             // Applied only when it's measured well: enough frames matched,

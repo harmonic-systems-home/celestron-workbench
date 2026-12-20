@@ -65,8 +65,10 @@ def read_run(folder: Path) -> dict:
     raw = folder / "captures" if (folder / "captures").is_dir() else folder
     run: dict = {"folder": folder.name, "simulated": "-simulated" in folder.name}
     plan, tiles = None, {}
-    if (raw / "session.ndjson").exists():
-        for line in open(raw / "session.ndjson"):
+    # With the camera's scale and turn put right, if moon_process.py had to.
+    log = next((p for p in (folder / "processing" / "session.ndjson", raw / "session.ndjson") if p.exists()), None)
+    if log:
+        for line in open(log):
             try:
                 r = json.loads(line)
             except ValueError:

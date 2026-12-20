@@ -102,6 +102,47 @@ def load_session(folder: Path) -> tuple[dict, list[dict]]:
     return plan, tiles
 
 
+def recalibrate(log: Path, out: Path, scale: float, turn: float) -> None:
+    """The session log as it would be had Orient Camera measured this scale
+    (arcsec a pixel) and turn (degrees): the places, which the app works out
+    from the mount through the calibration, move with it. The log itself is
+    the capture's record and stays as it is."""
+    lines = []
+    move = None
+    for line in log.read_text().splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if r.get("type") == "plan":
+            c = r["calibration"]
+            old = np.array([[c["a"], c["b"]], [c["c"], c["d"]]])
+            t = math.radians(turn - c["rotationDeg"])
+            k = c["arcsecPerPixel"] / scale
+            for way in (t, -t):
+                move = k * np.array([[math.cos(way), -math.sin(way)], [math.sin(way), math.cos(way)]])
+                new = move @ old
+                # Which way the angle runs depends on the mirroring; the
+                # app's CameraCalibration.rotationDeg is atan2(b, -a).
+                got = math.degrees(math.atan2(new[0, 1], -new[0, 0]))
+                if abs((got - turn + 180) % 360 - 180) < 1e-3:
+                    break
+            else:
+                sys.exit("Couldn't apply --camera to this calibration.")
+            c.update(a=new[0, 0], b=new[0, 1], c=new[1, 0], d=new[1, 1], arcsecPerPixel=scale, rotationDeg=turn)
+            r["moonRadiusPixels"] *= k
+            for tile in r["tiles"]:
+                tile["center"] = moved(move, tile["center"])
+        elif r.get("type") == "tile" and r.get("measured") and move is not None:
+            r["measured"] = moved(move, r["measured"])
+        lines.append(json.dumps(r))
+    out.write_text("\n".join(lines) + "\n")
+
+
+def moved(m: np.ndarray, p: dict) -> dict:
+    x, y = m @ (p["x"], p["y"])
+    return {"x": float(x), "y": float(y)}
+
+
 # SER and stacking -------------------------------------------------------------
 
 
@@ -983,12 +1024,12 @@ def positions(pto: Path) -> list[tuple[float, float, float]]:
     return out
 
 
-def rust_stitch(raw: Path, work: Path, mosaic: Path, left_out: set[int]) -> None:
+def rust_stitch(log: Path, work: Path, mosaic: Path, left_out: set[int]) -> None:
     """Places, blends, colour-balances and turns the mosaic, all in one."""
     print("Stitching with the Rust stitcher.", flush=True)
     part = work / "stitcher.json"
     r = subprocess.run([
-        RUST_STITCHER, raw / "session.ndjson", work / "stacked", mosaic, "--report", part,
+        RUST_STITCHER, log, work / "stacked", mosaic, "--report", part,
         "--placement", work / "placement.csv",
         *(["--leave-out", ",".join(map(str, sorted(left_out)))] if left_out else [])])
     if r.returncode:
@@ -1029,6 +1070,9 @@ def main() -> None:
                     help="a picture of the Moon that night to place the tiles by (repeatable)")
     ap.add_argument("--leave-out", default="", metavar="IDS",
                     help="tiles to leave out, by id (comma-separated): ones placed wrongly and nothing to fix them by")
+    ap.add_argument("--camera", nargs=2, type=float, metavar=("ARCSEC", "TURN"),
+                    help="the camera's scale (arcsec a pixel) and turn (degrees), when Orient Camera got them wrong "
+                         "(Rust stitcher only)")
     args = ap.parse_args()
 
     folder = args.session.expanduser().resolve()
@@ -1042,6 +1086,8 @@ def main() -> None:
     if not tiles:
         sys.exit("No captured tiles in the session log.")
     args.stitcher = args.stitcher or ("hugin" if args.reference else "rust")
+    if args.camera and args.stitcher != "rust":
+        sys.exit("--camera needs --stitcher rust.")
     if args.stitcher == "rust":
         if args.reference:
             sys.exit("--reference needs --stitcher hugin.")
@@ -1061,6 +1107,14 @@ def main() -> None:
         stacker = "quick"
     work = folder / "processing"
     (work / "stacked").mkdir(parents=True, exist_ok=True)
+    log, corrected = raw / "session.ndjson", work / "session.ndjson"
+    if args.camera:
+        recalibrate(log, corrected, *args.camera)
+        print("Camera taken as {:.4f}″ a pixel, turned {:.1f}°, not as Orient Camera had it.".format(*args.camera))
+        REPORT.update(camera_corrected=list(args.camera))
+        log = corrected
+    else:
+        corrected.unlink(missing_ok=True)
 
     how = {"pss": "Planetary System Stacker", "rust": "the Rust stacker", "quick": "the quick stack"}[stacker]
     print(f"{len(tiles)} tiles of {len(plan['tiles'])} planned; stacking with {how}.")
@@ -1086,7 +1140,7 @@ def main() -> None:
 
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     if args.stitcher == "rust":
-        rust_stitch(raw, work, mosaic, left_out)
+        rust_stitch(log, work, mosaic, left_out)
         finish_up(folder, work, mosaic, args.finisher)
         return
     match_channels([p for _, p in stacked])

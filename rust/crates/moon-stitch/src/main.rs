@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         }
         used.push((t, &placed.poses[k], placed.gains[k]));
     }
-    let side = (2.2 * plan.moon_radius_pixels) as usize & !1;
+    let side = side(&used, plan.moon_radius_pixels, top);
     let mut canvas = blend::blend(&used, side, top);
     report.colour_gains = Some(finish::balance(&mut canvas));
     let (canvas, how) = finish::to_sky(canvas, &plan.calibration);
@@ -94,6 +94,28 @@ fn main() -> Result<()> {
     }
     print(&report, tiles.len(), started);
     Ok(())
+}
+
+/// The canvas's side: 2.2 Moon radii, or 3 when sunlit Moon lies outside
+/// that, as when the plan's centre was well off the Moon's (by 170 px on
+/// 2026-12-19, which cut the limb off). What no tile reaches is trimmed.
+fn side(tiles: &[(&Tile, &place::Pose, f32)], radius: f64, top: f32) -> usize {
+    let usual = (2.2 * radius) as usize & !1;
+    let half = usual as f64 / 2.0 - 8.0;
+    let outside = tiles.par_iter().any(|(t, pose, _)| {
+        let g = t.grey(8);
+        (0..g.h).any(|y| {
+            (0..g.w).any(|x| {
+                let p = pose.place(t.place(x as f64, y as f64, 8));
+                g.at(x, y) > 0.04 * top && p.0.abs().max(p.1.abs()) > half
+            })
+        })
+    });
+    if outside {
+        (3.0 * radius) as usize & !1
+    } else {
+        usual
+    }
 }
 
 /// How fine the mosaic's detail is, from what the stacker wrote beside each

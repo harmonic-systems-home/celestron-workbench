@@ -17,6 +17,11 @@ prefix="${CWB_BUNDLE_ID_PREFIX:-com.popperbiz}"
 build=(swift build --package-path "$pkg" -c release --arch arm64 --arch x86_64)
 "${build[@]}" --product MoonMosaic
 bin="$("${build[@]}" --show-bin-path)/MoonMosaic"
+# The stacker, stitcher and finisher, run by the app as programs (ADR 0028).
+tools=(cwb-moon-stack cwb-moon-stitch cwb-moon-finish)
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  (cd "$root/rust" && cargo build --release --locked --target "$target" "${tools[@]/#/--package=}")
+done
 
 # The commit it was built from, "-modified" when the app's sources had
 # uncommitted changes: run records and logs name it, so a run's issues can
@@ -29,6 +34,10 @@ fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp "$bin" "$app/Contents/MacOS/MoonMosaic"
+for t in "${tools[@]}"; do
+  lipo -create "$root/rust/target/aarch64-apple-darwin/release/$t" \
+    "$root/rust/target/x86_64-apple-darwin/release/$t" -output "$app/Contents/MacOS/$t"
+done
 mkdir -p "$app/Contents/Resources"
 cp "$pkg/Icon/AppIcon.icns" "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -53,6 +62,7 @@ PLIST
 # builds; an ad-hoc signature is new each build and asks again.
 ident=$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" \
   | grep -F "${APPLE_TEAM_ID:+($APPLE_TEAM_ID)}" | head -1 | awk '{print $2}')
+for t in "${tools[@]}"; do codesign --force --sign "${ident:--}" "$app/Contents/MacOS/$t"; done
 codesign --force --sign "${ident:--}" "$app"
 echo "Built $app"
 

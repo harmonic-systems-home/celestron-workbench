@@ -12,6 +12,8 @@
 #     --finisher    rust, this project's own (default), or python,
 #                   moon_finish.py's own steps
 #     --reference   place tiles by another picture of the Moon (uses hugin)
+#     --camera ARCSEC TURN  the camera's scale and turn, when Orient Camera
+#                   got them wrong
 #     --pss PATH    PlanetarySystemStacker (default ~/venvs/pss/bin/…, or $PSS)
 #     --hugin DIR   Hugin's command-line tools (default
 #                   /Applications/Hugin/tools_mac, or $HUGIN_TOOLS)

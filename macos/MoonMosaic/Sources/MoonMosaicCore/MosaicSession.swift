@@ -98,6 +98,8 @@ public enum TileState: Sendable, Equatable {
 public enum MosaicEvent: Sendable {
     case message(String)
     case tile(Int, TileState)
+    /// A tile's video is on disk, ready to stack: `frames` of `captured`.
+    case saved(Int, URL, frames: Int, captured: Int)
     /// Where a search is in its pattern, for the search map.
     case search(SearchProgress)
     /// What the running step is doing now (nil when done), for the status.
@@ -1433,6 +1435,8 @@ public final class MosaicSession: @unchecked Sendable {
         let url = folder.appendingPathComponent(name)
         let info = camera.info
         let start = first
+        let onEvent = self.onEvent
+        let id = tile.id
         pendingWrite = (
             tile.id,
             Task.detached(priority: .utility) {
@@ -1441,6 +1445,7 @@ public final class MosaicSession: @unchecked Sendable {
                     instrument: info.name, telescope: "Moon mosaic", start: start)
                 for f in kept { try writer.append(f) }
                 try writer.finish()
+                onEvent(.saved(id, url, frames: frames, captured: captured))
             }
         )
         stacks[tile.id] = stack

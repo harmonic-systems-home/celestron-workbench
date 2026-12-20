@@ -27,7 +27,7 @@ struct ContentView: View {
     @Bindable var model: AppModel
     @State private var panel = Panel.camera
 
-    enum Panel { case camera, focus, preview }
+    enum Panel { case camera, focus, preview, mosaic }
 
     /// The control column's width.
     static let leftWidth: CGFloat = 360
@@ -75,6 +75,8 @@ struct ContentView: View {
         .font(.system(size: 13, design: .rounded))
         .preferredColorScheme(.dark)
         .onChange(of: model.showPreviewRequest) { panel = .preview }
+        // Only from the preview: the next run may be under way by now.
+        .onChange(of: model.mosaicReady) { if panel == .preview { panel = .mosaic } }
         .sheet(isPresented: $model.showSettings) { SettingsView(model: model, palette: palette) }
         .alert(
             "Not enough disk space",
@@ -257,6 +259,7 @@ struct ContentView: View {
                     Text(progress(finish: finish)).font(.system(size: 12, design: .rounded))
                         .foregroundStyle(palette.text).lineLimit(1)
                 }
+                if let p = model.processor, let run = p.shown { stacking(p, run) }
                 if let d = model.stepDetail {
                     Text(d).font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(palette.bright).lineLimit(2)
@@ -264,6 +267,35 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 6)
+    }
+
+    /// The stacking's own progress, under the capture's; once the capture is
+    /// over it says the scope is free.
+    @ViewBuilder private func stacking(_ p: FieldProcessor, _ run: FieldProcessor.Run) -> some View {
+        let working = run.phase != .done
+        if working {
+            ProgressView(value: Double(run.stacked.count + run.failed.count), total: Double(max(run.asked, 1)))
+                .tint(model.isNight ? palette.text : .blue)
+        }
+        Text(stackingText(p, run)).font(.system(size: 12, design: .rounded))
+            .foregroundStyle(palette.text).lineLimit(1)
+        if working, p.busy, !run.capturing, model.finishAt == nil {
+            Text(model.connected ? "Capture done: Disconnect, then move the scope" : "Capture done: the scope is free to move")
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.bright).lineLimit(2)
+        }
+    }
+
+    private func stackingText(_ p: FieldProcessor, _ run: FieldProcessor.Run) -> String {
+        let count = "\(run.stacked.count) of \(run.asked) stacked"
+        switch run.phase {
+        case .waiting: return run.capturing && p.waitsForCapture ? "Stacking starts after the capture" : count
+        case .stacking(let id): return "\(count) · tile \(id) now"
+        case .stitching: return "\(count) · stitching"
+        case .finishing: return "\(count) · finishing the picture"
+        case .done: return "Mosaic finished"
+        case .failed(let why): return why
+        }
     }
 
     private var controls: some View {
@@ -516,10 +548,10 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 18) {
                 PaletteSegmented(
-                    options: [(Panel.camera, "Camera"), (Panel.focus, "Focus"), (Panel.preview, "Mosaic preview")],
+                    options: [(Panel.camera, "Camera"), (Panel.focus, "Focus"), (Panel.preview, "Mosaic preview"), (Panel.mosaic, "Finished mosaic")],
                     selection: $panel, palette: palette
                 )
-                .frame(width: 350)
+                .frame(width: 470)
                 Spacer()
                 stepper(
                     exposureText, enabled: model.busy == nil,
@@ -540,7 +572,7 @@ struct ContentView: View {
                         .padding(.trailing, statsInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    Text(panel == .preview ? "No preview yet" : "No camera image")
+                    Text(panel == .preview ? "No preview yet" : panel == .mosaic ? "No finished mosaic yet" : "No camera image")
                         .foregroundStyle(palette.dim)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -565,6 +597,10 @@ struct ContentView: View {
                         ? "Click the image to bring that point to the centre."
                         : "Click-to-recentre works once the camera is oriented.")
                     .font(.system(size: 12, design: .rounded)).foregroundStyle(palette.dim)
+            }
+            if panel == .mosaic, let r = model.processor?.runs.last(where: { $0.result != nil })?.result {
+                Text(AppModel.measures(r).prefix(1).uppercased() + AppModel.measures(r).dropFirst() + ".")
+                    .font(.system(size: 13, design: .rounded)).foregroundStyle(palette.text)
             }
             if panel == .focus {
                 focusGraph().frame(height: 96)
@@ -661,6 +697,7 @@ struct ContentView: View {
         case .camera: model.liveImage
         case .focus: model.focusImage
         case .preview: model.previewImage
+        case .mosaic: model.mosaicImage
         }
     }
 
@@ -1170,6 +1207,13 @@ struct SettingsView: View {
                     Text("Never").tag("omit")
                 }
                 Text("Takes effect at the next Plan. By day earthshine never shows, so Auto leaves them out.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Stack and stitch on this Mac", selection: $model.stackingMode) {
+                    Text("While capturing").tag("auto")
+                    Text("After the capture").tag("after")
+                    Text("Never").tag("off")
+                }
+                Text("While capturing needs 16 GB of memory; with less, stacking waits for the capture to end. The scope can be moved once the capture is done.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Moves between tiles", selection: $model.tileMovesMode) {
                     Text("Gotos to the motor position").tag("goto")

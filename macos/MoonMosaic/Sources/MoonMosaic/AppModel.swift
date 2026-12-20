@@ -41,6 +41,20 @@ final class AppModel {
             applyCamera()
         }
     }
+    /// Stacking on this Mac (FieldProcessor.Mode): auto, after or off.
+    var stackingMode: String {
+        didSet {
+            save()
+            processor?.mode = FieldProcessor.Mode(rawValue: stackingMode) ?? .auto
+        }
+    }
+    /// Stacks and stitches beside the capture (ADR 0028); it outlives the
+    /// connection, so the scope can go in while it works.
+    private(set) var processor: FieldProcessor?
+    private(set) var mosaicImage: CGImage?
+    /// Asks the main window to show the finished mosaic.
+    private(set) var mosaicReady = 0
+    private let processingAwake = KeepAwake(reason: "Stacking the mosaic")
     /// The survey that finds the Moon's centre (ADR 0019, amendment 1).
     var surveyExposureMs: Double {
         didSet {
@@ -355,6 +369,7 @@ final class AppModel {
         keepFraction = d["keepFraction"] as? Double ?? 0.4
         exposureMs = d["exposureMs"] as? Double ?? 2
         gain = d["gain"] as? Int ?? 100
+        stackingMode = d["stackingMode"] as? String ?? "auto"
         surveyExposureMs = d["surveyExposureMs"] as? Double ?? 100
         surveyGain = d["surveyGain"] as? Int ?? 300
         simulate = d["simulate"] as? Bool ?? false
@@ -380,6 +395,14 @@ final class AppModel {
         sunOverrideDeg = nil
         save()
         updatePalette()
+        let processor = FieldProcessor(
+            tools: Bundle.main.executableURL?.deletingLastPathComponent(),
+            mode: FieldProcessor.Mode(rawValue: stackingMode) ?? .auto,
+            say: { [weak self] in self?.say($0) }, finished: { [weak self] in self?.mosaicFinished($0) })
+        self.processor = processor
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { _ in MainActor.assumeIsolated { processor.stop() } }
         simulator.onSkyChanged = { [weak self] in self?.reinstallSimulatedSky() }
         simulator.onSpeedChanged = { [weak self] k in self?.applySimSpeed(k) }
         simulator.onMountFault = { [weak self] f in self?.injectMountFault(f) }
@@ -397,7 +420,7 @@ final class AppModel {
         let d: [String: Any] = [
             "latitude": latitude, "longitude": longitude, "focalLengthMm": focalLengthMm,
             "overlap": overlap, "videoSeconds": videoSeconds, "keepFraction": keepFraction, "exposureMs": exposureMs,
-            "gain": gain, "surveyExposureMs": surveyExposureMs, "surveyGain": surveyGain,
+            "gain": gain, "stackingMode": stackingMode, "surveyExposureMs": surveyExposureMs, "surveyGain": surveyGain,
             "simulate": simulate, "simulatedCamera": simulatedCamera, "setHandController": setHandController, "paletteMode": paletteMode, "folder": folder.path,
             "searchPattern": searchPattern.rawValue, "searchStepDeg": searchStepDeg,
             "searchReachDeg": searchReachDeg, "testMode": testMode, "testAltitudeDeg": testAltitudeDeg, "searchSky": searchSky,
@@ -921,7 +944,10 @@ final class AppModel {
                 self.recordStep(step?.title ?? name, started: started, ok: ok, estimate: step?.estimateSeconds)
                 // The capture's lines (its failure and its time too) are in
                 // the run's log and record; the Hold after isn't the run's.
-                if step == .start { self.runFolderOpen = false }
+                if step == .start {
+                    self.runFolderOpen = false
+                    if let folder = self.runFolder { self.captureOver(folder) }
+                }
                 if ok && ((resumeHold && wasHolding) || holdAfter) && !self.holding {
                     self.toggleHold()
                 }
@@ -1679,6 +1705,7 @@ final class AppModel {
         finishAt = Date().addingTimeInterval(Double(captureTotal) * (videoSeconds + 8))
         let paused = self.paused
         let shouldContinue: @Sendable () -> Bool = { !paused.value }
+        processor?.captureStarts(in: runFolder, site: sessionSite, tiles: toShoot)
         // Afterwards Hold re-centres on the Moon and keeps it there, ready
         // for another run without finding it again.
         perform(tiles == nil ? "Capturing" : "Redoing", step: .start, holdAfter: true) { [weak self] in
@@ -1702,6 +1729,34 @@ final class AppModel {
                 self.makePreview { [weak self] in self?.savePreview(in: runFolder, redo: tiles != nil) }
             }
         }
+    }
+
+    /// The capture has ended, finished, stopped or failed.
+    private func captureOver(_ folder: URL) {
+        guard let processor else { return }
+        processor.captureEnds(in: folder)
+        guard processor.busy else { return }
+        say("Capture done: Disconnect, and the scope is free to move. Stacking carries on.")
+    }
+
+    private func mosaicFinished(_ run: FieldProcessor.Run) {
+        guard let r = run.result else { return }
+        if let source = CGImageSourceCreateWithURL(r.picture as CFURL, nil) {
+            mosaicImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        say("Mosaic finished: \(Self.measures(r)). Saved as \(run.folder.lastPathComponent)/field/\(r.picture.lastPathComponent).")
+        mosaicReady += 1
+    }
+
+    /// "a point spreads to 2.3″, …" for the finished mosaic.
+    static func measures(_ r: FieldProcessor.Result) -> String {
+        var parts: [String] = []
+        if let b = r.blurArcsec { parts.append(String(format: "a point spreads to %.1f″", b)) }
+        if let c = r.clearArcsec { parts.append(String(format: "detail clear to %.1f″", c)) }
+        if let s = r.seamPixels { parts.append(String(format: "seams meet to %.2f px", s)) }
+        parts.append("\(r.tilesPlaced) tiles lined up")
+        if !r.leftOut.isEmpty { parts.append("left out: \(r.leftOut.map(String.init).joined(separator: ", "))") }
+        return parts.joined(separator: ", ")
     }
 
     func pause() {
@@ -1805,7 +1860,9 @@ final class AppModel {
             tileStates[id] = state
             // What the capture is doing right now, under "Capturing…".
             switch state {
-            case .moving: stepDetail = "Tile \(id): moving to it"
+            case .moving:
+                stepDetail = "Tile \(id): moving to it"
+                if let runFolder { processor?.tileStarts(id, in: runFolder) }
             case .capturing: stepDetail = String(format: "Tile %d: recording %.0f s of video", id, videoSeconds)
             default: break
             }
@@ -1830,6 +1887,8 @@ final class AppModel {
             }
             searchProgress = p
         case .detail(let d): stepDetail = d
+        case .saved(let id, let url, let frames, let captured):
+            processor?.saved(id, video: url, frames: frames, captured: captured, at: sessionNow)
         }
     }
 
@@ -1946,6 +2005,8 @@ final class AppModel {
     }
 
     private func poll() {
+        let working = processor?.busy ?? false
+        if processingAwake.isOn != working { processingAwake.isOn = working }
         if Date().timeIntervalSince(paletteCheckedAt) > 60 { updatePalette() }
         guard let mount else { return }
         if let s = try? mount.status() {
