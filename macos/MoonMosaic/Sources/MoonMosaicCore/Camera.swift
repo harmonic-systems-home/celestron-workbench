@@ -24,6 +24,11 @@ public struct CameraInfo: Sendable, Equatable {
     public let isColor: Bool
     /// 0 RG, 1 BG, 2 GR, 3 GB (ZWO's ASI_BAYER_PATTERN).
     public let bayerPattern: Int
+
+    public init(name: String, width: Int, height: Int, pixelSizeUm: Double, isColor: Bool, bayerPattern: Int) {
+        (self.name, self.width, self.height) = (name, width, height)
+        (self.pixelSizeUm, self.isColor, self.bayerPattern) = (pixelSizeUm, isColor, bayerPattern)
+    }
 }
 
 /// What the app needs from a camera: video frames at a set exposure and gain.
@@ -65,6 +70,7 @@ public final class ZWOLibrary: @unchecked Sendable {
     typealias SetControl = @convention(c) (Int32, Int32, Int, Int32) -> Int32
     typealias VideoData = @convention(c) (Int32, UnsafeMutablePointer<UInt8>, Int, Int32) -> Int32
     typealias Version = @convention(c) () -> UnsafePointer<CChar>?
+    typealias Dropped = @convention(c) (Int32, UnsafeMutablePointer<Int32>) -> Int32
 
     let handle: UnsafeMutableRawPointer
     let count: Count
@@ -78,6 +84,9 @@ public final class ZWOLibrary: @unchecked Sendable {
     let stopVideo: ById
     let videoData: VideoData
     let version: Version
+    /// Frames the camera made that weren't read in time, since video
+    /// started (optional: not in every version of the library).
+    let dropped: Dropped?
 
     /// Layout of ASI_CAMERA_INFO (248 bytes on 64-bit macOS).
     static let infoSize = 248
@@ -120,6 +129,7 @@ public final class ZWOLibrary: @unchecked Sendable {
         stopVideo = try sym("ASIStopVideoCapture", ById.self)
         videoData = try sym("ASIGetVideoData", VideoData.self)
         version = try sym("ASIGetSDKVersion", Version.self)
+        dropped = dlsym(h, "ASIGetDroppedFrames").map { unsafeBitCast($0, to: Dropped.self) }
     }
 
     public var sdkVersion: String {
@@ -205,6 +215,14 @@ public final class ZWOCamera: Camera, @unchecked Sendable {
 
     public func stop() {
         _ = library.stopVideo(id)
+    }
+
+    /// Frames the camera made but nobody read in time, since video started;
+    /// nil if the library can't say.
+    public var droppedFrames: Int? {
+        guard let f = library.dropped else { return nil }
+        var n: Int32 = 0
+        return f(id, &n) == 0 ? Int(n) : nil
     }
 
     deinit {

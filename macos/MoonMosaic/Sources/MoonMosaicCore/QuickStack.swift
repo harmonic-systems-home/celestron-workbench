@@ -70,7 +70,7 @@ public struct QuickStack: Sendable {
 
     /// Gradient energy per pixel of the Moon: dark sky (a limb tile's
     /// corner) is left out so it doesn't make a sharp tile look soft.
-    static func sharpness(_ f: Frame) -> Double {
+    public static func sharpness(_ f: Frame) -> Double {
         let b = bin4(f)
         let (w, h) = (f.width / 4, f.height / 4)
         var e: Double = 0

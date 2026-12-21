@@ -15,6 +15,7 @@ let package = Package(
         .executable(name: "MoonMosaicSynth", targets: ["MoonMosaicSynth"]),
         .executable(name: "MoonMosaicRehearse", targets: ["MoonMosaicRehearse"]),
         .executable(name: "MoonMosaicReplay", targets: ["MoonMosaicReplay"]),
+        .executable(name: "MoonMosaicSoak", targets: ["MoonMosaicSoak"]),
     ],
     targets: [
         // The Rust adapter's C interface (rust/crates/mount-ffi).
@@ -38,6 +39,10 @@ let package = Package(
         // The field preview rebuilt from a run's saved tiles, to check it
         // against the desktop stitch.
         .executableTarget(name: "MoonMosaicReplay", dependencies: ["MoonMosaicCore"]),
+        // The real camera streaming as in a capture while the field
+        // processing stacks and stitches a run captured before: does the
+        // processing cost camera frames?
+        .executableTarget(name: "MoonMosaicSoak", dependencies: ["MoonMosaicCore"]),
         .testTarget(name: "MoonMosaicCoreTests", dependencies: ["MoonMosaicCore"]),
     ]
 )
