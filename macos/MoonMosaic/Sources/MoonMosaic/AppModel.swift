@@ -1478,6 +1478,7 @@ final class AppModel {
     /// After coarse focus (2026-12-16): Orient Camera, then Orient Moon.
     func orientAfterFocus() {
         flowDone.insert(.cameraSettings)
+        logFocus()
         perform("Orienting the camera, then finding the centre", step: .orientCamera, resumeHold: true) { [weak self] s in
             let o = try await s.orientCamera()
             await self?.oriented(o.calibration, camera: s.camera.info.name)
@@ -1489,6 +1490,21 @@ final class AppModel {
             await self?.centred(s)
             await MainActor.run { self?.flowDone.insert(.orientMoon) }
         }
+    }
+
+    /// Where the focus was left, for the log and the run's report (2026-12-21:
+    /// a night's softness couldn't be told from its focus afterwards). The
+    /// share of best is what compares between nights.
+    private func logFocus() {
+        guard let f = focusAid.summary() else {
+            say("Focus: no settled sharpness readings to record.")
+            return
+        }
+        say(
+            String(
+                format: "Focus: sharpness %.0f when Focused was pressed (median of the last %d settled frames), "
+                    + "best %.0f: %.0f%% of best, at %.1f ms and gain %d.",
+                f.now, f.samples, f.best, 100 * f.shareOfBest, exposureMs, gain))
     }
 
     /// Orient Camera's result: remembered for this camera, and compared with

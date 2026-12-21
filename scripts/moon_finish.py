@@ -110,6 +110,14 @@ def read_run(folder: Path) -> dict:
         if setups:
             st = dt.datetime.strptime(setups[-1][6:22], "%Y-%m-%d_%H-%M").astimezone()
             run["connected"] = st
+            # Where the focus was left, as the app logged it (since 2026-12-21).
+            setup_log = folder.parent / setups[-1] / "log.txt"
+            if setup_log.exists():
+                said = re.findall(r"Focus: sharpness (\d+) .*?best (\d+): (\d+)% of best",
+                                  setup_log.read_text(errors="replace"))
+                if said:
+                    now, best, share = map(int, said[-1])
+                    run["focus"] = {"sharpness": now, "best": best, "share_of_best_pct": share}
     rec = {}
     if (raw / "run-record.json").exists():
         rec = json.loads((raw / "run-record.json").read_text())
@@ -931,6 +939,8 @@ def report(folder: Path, run: dict, entry: dict, issues: dict, equipment: dict, 
              + (f"{run['frames_recorded']} frames/tile, best {run['frames_per_tile']} kept"
                 if run["frames_recorded"] > run["frames_per_tile"] else f"{run['frames_per_tile']} frames/tile")
              if run.get("fps") else "?"),
+            *([("Focus", f"{run['focus']['share_of_best_pct']}% of the best sharpness seen when Focused was pressed "
+                          f"({run['focus']['sharpness']} of {run['focus']['best']})")] if run.get("focus") else []),
             ("Moon Mosaic", (commit_line(run["version"]) or run["version"]) + (" (estimated)" if run["version_estimated"] else "")),
         ])
         y = section(fig, y, "Telescope & Optics", optics_lines(equipment, cam, run, plan))

@@ -191,3 +191,18 @@ private func blur(_ f: Frame, radius: Int) -> Frame {
     #expect(settledSharp.settled == true)
     #expect(fa.settledBest?.sharpness == settledSharp.sharpness)
 }
+
+@Test func focusSummarySaysHowNearTheBestItStopped() {
+    let fa = FocusAssist(settleThresholdPx: 1.5, settleWindow: 2)
+    #expect(fa.summary() == nil)
+    let sharp = disk(cx: 160, cy: 120, r: 40)
+    let soft = blur(sharp, radius: 3)
+    for _ in 0..<3 { _ = fa.add(sharp) }
+    // Turned past focus and left there: the recent frames are the soft ones.
+    for _ in 0..<5 { _ = fa.add(soft) }
+    let s = try! #require(fa.summary(last: 5))
+    #expect(s.best == fa.settledBest?.sharpness)
+    #expect(s.now == Focus.sharpness(Focus.crop(soft)))
+    #expect(s.samples == 5)
+    #expect(s.shareOfBest < 1 && s.shareOfBest > 0)
+}

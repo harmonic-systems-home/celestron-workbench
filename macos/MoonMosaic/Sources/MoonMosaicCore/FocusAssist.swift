@@ -83,6 +83,28 @@ public final class FocusAssist: @unchecked Sendable {
         history.filter(\.settled).max { $0.sharpness < $1.sharpness }
     }
 
+    /// Where the focus stood when the operator called it done, for the log:
+    /// the median of the last `count` settled samples (one frame flickers
+    /// with the seeing), the best settled sample, and how near the first is
+    /// to the second. The numbers depend on the exposure, the gain and what
+    /// is in view, so only the share of best compares between nights. Nil
+    /// with nothing settled.
+    public struct Summary: Sendable, Equatable {
+        public let now: Double
+        public let best: Double
+        public let samples: Int
+        public var shareOfBest: Double { best > 0 ? now / best : 0 }
+    }
+
+    public func summary(last count: Int = 10) -> Summary? {
+        let settled = history.filter(\.settled)
+        guard let best = settledBest, !settled.isEmpty else { return nil }
+        let recent = settled.suffix(max(1, count)).map(\.sharpness).sorted()
+        let mid = recent.count / 2
+        let median = recent.count % 2 == 1 ? recent[mid] : (recent[mid - 1] + recent[mid]) / 2
+        return Summary(now: median, best: best.sharpness, samples: recent.count)
+    }
+
     /// Forget the shake and history (e.g. when refocusing for a new optic).
     public func reset() {
         lastCentroid = nil
