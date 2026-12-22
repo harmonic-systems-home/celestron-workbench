@@ -36,3 +36,15 @@ private final class CountingCamera: Camera, @unchecked Sendable {
     }
     func stop() { running = false }
 }
+
+/// The disk estimate's frame rates: as measured, and too many for a camera
+/// not yet measured (2026-12-22: 80 assumed made the ASI662MC's whole Moon
+/// look 14 GB smaller than it was).
+@Test func eachCameraIsGivenItsMeasuredFrameRate() {
+    func info(_ name: String) -> CameraInfo {
+        CameraInfo(name: name, width: 1920, height: 1080, pixelSizeUm: 2.9, isColor: true, bayerPattern: 0)
+    }
+    #expect(info("ZWO ASI482MC").framesPerSecond == 92)
+    #expect(info("ZWO ASI662MC").framesPerSecond == 108)
+    #expect(info("ZWO ASI585MC").framesPerSecond >= 108)
+}

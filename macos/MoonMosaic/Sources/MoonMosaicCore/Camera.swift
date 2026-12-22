@@ -16,6 +16,18 @@ public struct Frame: Sendable {
     }
 }
 
+/// Frames a second at 1920×1080 RAW8 with high-speed mode, as measured on
+/// the laptop, for the disk-space estimate: the ASI482MC at 91 (captures,
+/// 2026-12-16 on), the ASI662MC at 107.6 (MoonMosaicSoak, 2026-12-22). Any
+/// other camera is given 110, so the estimate errs towards too much.
+extension CameraInfo {
+    public var framesPerSecond: Double {
+        if name.contains("482") { return 92 }
+        if name.contains("662") { return 108 }
+        return 110
+    }
+}
+
 public struct CameraInfo: Sendable, Equatable {
     public let name: String
     public let width: Int

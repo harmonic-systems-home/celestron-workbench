@@ -1650,14 +1650,18 @@ final class AppModel {
         return v?.volumeAvailableCapacityForImportantUsage
     }
 
-    /// One tile's video: raw 8-bit frames at up to about 80 a second
-    /// (2026-11-19: 231 frames, 479 MB, for 3 s of 1920×1080), of which the
-    /// sharpest `keepFraction` are saved.
+    /// One tile's video: raw 8-bit frames at the camera's measured rate
+    /// (2026-12-22: the ASI662MC's 108 a second, where 80 was assumed, put
+    /// a whole Moon at 41 GB that needs 55), of which the sharpest
+    /// `keepFraction` are saved.
     private func bytesPerTile() -> Int64 {
         let info = session?.camera.info
         let frame = Int64((info?.width ?? 1920) * (info?.height ?? 1080))
-        return frame * Int64((80 * videoSeconds * keepFraction).rounded(.up)) + 1_000_000
+        return frame * Int64((framesPerSecond * videoSeconds * keepFraction).rounded(.up)) + 1_000_000
     }
+
+    /// The camera's frame rate for the disk estimate (110 before one is connected).
+    private var framesPerSecond: Double { session?.camera.info.framesPerSecond ?? 110 }
 
     /// The longest video per tile (to 0.5 s, at least 1 s) for which `tiles`
     /// tiles fit in `free` bytes with a tenth spare; nil if none does. The
@@ -1668,7 +1672,7 @@ final class AppModel {
         let info = session?.camera.info
         let frame = Double((info?.width ?? 1920) * (info?.height ?? 1080))
         let perTile = Double(free) * 0.9 / Double(tiles) - 1_000_000
-        let seconds = (perTile / (frame * 80 * keepFraction) * 2).rounded(.down) / 2
+        let seconds = (perTile / (frame * framesPerSecond * keepFraction) * 2).rounded(.down) / 2
         return seconds >= 1 && seconds < videoSeconds ? seconds : nil
     }
 
