@@ -14,6 +14,21 @@ public final class FieldProcessor {
     /// it, always after the capture, or never.
     public enum Mode: String, Sendable { case auto, after, off }
 
+    /// What becomes of a tile's video once its stack is on disk. Each run is
+    /// marked with the choice in force when it starts (`field/videos.txt`);
+    /// runs from before this have no mark and are never touched.
+    public enum VideoKeeping: String, Sendable, CaseIterable {
+        /// Kept, unless a later run is set to `.whenShortAll`.
+        case keep
+        /// Deleted, oldest first, when the space for the next tiles runs
+        /// short: only from runs marked so (or `.once`).
+        case whenShort
+        /// The same, and once those are gone from runs marked `.keep` too.
+        case whenShortAll
+        /// Deleted as soon as it is stacked.
+        case once
+    }
+
     /// How one run's processing stands.
     public enum Phase: Equatable, Sendable {
         case waiting, stacking(tile: Int), stitching, finishing, done
@@ -57,6 +72,18 @@ public final class FieldProcessor {
 
     public private(set) var runs: [Run] = []
     public var mode: Mode { didSet { pump() } }
+    /// The choice for runs started from now on, and how far deleting reaches.
+    public var keeping: VideoKeeping = .keep
+    /// Free space to keep, for the videos not yet stacked (set at Start).
+    public var reserve: Int64 = 0
+    /// Free bytes where a folder lives (a stand-in in tests).
+    public var freeSpace: (URL) -> Int64? = { url in
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return v?.volumeAvailableCapacityForImportantUsage
+    }
+    /// Said once a capture: videos are being deleted, or none can be.
+    private var saidReaping = false
+    private var saidStuck = false
     /// The run on screen: the one being worked on, else the newest.
     public var shown: Run? { runs.first { !$0.built || $0.capturing } ?? runs.last }
     /// There is work left that needs no capture to go on.
@@ -107,6 +134,10 @@ public final class FieldProcessor {
         } else {
             runs.append(Run(folder: folder, site: site, asked: tiles))
         }
+        let out = folder.appendingPathComponent("field")
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try? Data((keeping.rawValue + "\n").utf8).write(to: out.appendingPathComponent("videos.txt"))
+        (saidReaping, saidStuck) = (false, false)
     }
 
     /// A tile is about to be shot (again): what was made of its last video
@@ -122,6 +153,7 @@ public final class FieldProcessor {
             cancelled = true
             c.process.terminate()
         }
+        reap(beside: folder)
     }
 
     /// A tile's video is on disk. `at` is the session's time.
@@ -221,6 +253,11 @@ public final class FieldProcessor {
         runs[k].phase = .waiting
         if r.ok {
             runs[k].stacked.insert(v.id)
+            if Self.keeping(of: folder) == .once, Self.stackIsOf(v.url) {
+                try? FileManager.default.removeItem(at: v.url)
+                note("tile \(v.id): video deleted once stacked", in: folder)
+            }
+            reap(beside: folder)
         } else {
             runs[k].failed.insert(v.id)
             try? FileManager.default.removeItem(at: out)
@@ -287,6 +324,83 @@ public final class FieldProcessor {
         guard runs[k].built else { return }
         runs[k].phase = .failed(what)
         say("\(what) (\(r.text)). The tiles are safe.")
+    }
+
+    // MARK: Deleting stacked videos
+
+    /// The choice a run was started with (nil: from before there was one).
+    static func keeping(of folder: URL) -> VideoKeeping? {
+        let url = folder.appendingPathComponent("field/videos.txt")
+        return (try? String(contentsOf: url, encoding: .utf8)).flatMap {
+            VideoKeeping(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    /// The video's stack is on disk, made after the video was saved (a tile
+    /// shot again has a newer video than its old stack).
+    static func stackIsOf(_ video: URL) -> Bool {
+        let stem = video.deletingPathExtension().lastPathComponent
+        let tiles = video.deletingLastPathComponent().appendingPathComponent("field/stacked")
+        let tif = tiles.appendingPathComponent(stem + ".tif")
+        let json = tiles.appendingPathComponent(stem + ".json")
+        let fm = FileManager.default
+        guard let t = try? fm.attributesOfItem(atPath: tif.path), fm.fileExists(atPath: json.path),
+            let v = try? fm.attributesOfItem(atPath: video.path),
+            (t[.size] as? Int64 ?? 0) > 0,
+            let tm = t[.modificationDate] as? Date, let vm = v[.modificationDate] as? Date
+        else { return false }
+        return tm >= vm
+    }
+
+    /// Videos that may go, in the order they go: the stacked videos of the
+    /// runs beside `folder` marked to let them go, oldest first; with `all`,
+    /// then those of runs marked `.keep`.
+    func deletable(beside folder: URL, all: Bool) -> [(url: URL, bytes: Int64)] {
+        let fm = FileManager.default
+        let root = folder.deletingLastPathComponent()
+        let busy = Set(runs.flatMap { $0.pending.map(\.url.standardizedFileURL.path) })
+        var first: [(URL, Int64, Date)] = [], then: [(URL, Int64, Date)] = []
+        for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            guard let k = Self.keeping(of: dir) else { continue }
+            let lets = k != .keep
+            guard lets || all else { continue }
+            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+                guard f.lastPathComponent.hasPrefix("tile-"), f.pathExtension == "ser",
+                    !busy.contains(f.standardizedFileURL.path), Self.stackIsOf(f),
+                    let a = try? fm.attributesOfItem(atPath: f.path)
+                else { continue }
+                let item = (f, a[.size] as? Int64 ?? 0, a[.modificationDate] as? Date ?? .distantPast)
+                if lets { first.append(item) } else { then.append(item) }
+            }
+        }
+        return (first.sorted { $0.2 < $1.2 } + then.sorted { $0.2 < $1.2 }).map { ($0.0, $0.1) }
+    }
+
+    /// Stacked videos that could go now, in bytes (for the disk check at Start).
+    public func deletableBytes(beside folder: URL) -> Int64 {
+        guard keeping != .keep else { return 0 }
+        return deletable(beside: folder, all: keeping == .whenShortAll).reduce(0) { $0 + $1.bytes }
+    }
+
+    /// Deletes stacked videos, oldest first, until `reserve` is free.
+    func reap(beside folder: URL) {
+        guard keeping != .keep, reserve > 0, var free = freeSpace(folder), free < reserve else { return }
+        var gone: [String: Int] = [:]
+        for v in deletable(beside: folder, all: keeping == .whenShortAll) where free < reserve {
+            guard (try? FileManager.default.removeItem(at: v.url)) != nil else { continue }
+            free += v.bytes
+            let run = v.url.deletingLastPathComponent()
+            note("\(v.url.lastPathComponent): video deleted for space (stacked)", in: run)
+            gone[run.lastPathComponent, default: 0] += 1
+        }
+        if !gone.isEmpty, !saidReaping {
+            saidReaping = true
+            say("Disk space short: deleting stacked videos, oldest first ("
+                + gone.sorted { $0.key < $1.key }.map { "\($0.value) from \($0.key)" }.joined(separator: ", ") + ").")
+        } else if gone.isEmpty, free < reserve, !saidStuck, runs.contains(where: \.capturing) {
+            saidStuck = true
+            say(String(format: "Disk space short (%.1f GB free), and no stacked video can go yet.", Double(free) / 1e9))
+        }
     }
 
     // MARK: Programs

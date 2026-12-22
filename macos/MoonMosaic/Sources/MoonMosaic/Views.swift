@@ -1215,6 +1215,14 @@ struct SettingsView: View {
                 }
                 Text("While capturing needs 16 GB of memory; with less, stacking waits for the capture to end. The scope can be moved once the capture is done.")
                     .font(.caption).foregroundStyle(.secondary)
+                Picker("Videos after stacking", selection: $model.videoKeeping) {
+                    Text("Keep all").tag("keep")
+                    Text("Delete when space runs short").tag("whenShort")
+                    Text("Delete when short, kept runs too").tag("whenShortAll")
+                    Text("Delete once stacked").tag("once")
+                }
+                Text("Each run keeps the choice it was started with. When space runs short, stacked videos go oldest first, only from runs started with a Delete choice; \"kept runs too\" then takes them from Keep all runs as well. A video goes only once its stacked tile (about 5 MB, where the video is about 700 MB) is on disk; the mosaic can still be stitched and finished again at home, but not stacked again.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Moves between tiles", selection: $model.tileMovesMode) {
                     Text("Gotos to the motor position").tag("goto")
                     Text("Rate moves on the tracking").tag("rate")

@@ -82,6 +82,7 @@ def read_run(folder: Path) -> dict:
     done = [t for t in tiles.values() if t.get("state") == "done"]
     run["tiles_captured"] = len(done)
     run["sers"] = len(list(raw.glob("tile-*.ser")))
+    run["stacked_on_laptop"] = stacked_tiles(folder)
     if plan:
         run["tiles_planned"] = len(plan["tiles"])
         run["camera"] = plan.get("camera")
@@ -264,11 +265,18 @@ def base_name(folder: Path) -> str:
     return folder.name.removesuffix(NO_CAPTURE)
 
 
+def stacked_tiles(folder: Path) -> int:
+    """Tiles stacked on the laptop (field/stacked, maybe under captures/)."""
+    return max(len(list((d / "field" / "stacked").glob("tile-*.tif"))) for d in (folder, folder / "captures"))
+
+
 def tidy(folder: Path) -> Path:
     """Captures into captures/; a run with no tiles renamed. Returns the folder."""
     top_sers = list(folder.glob("tile-*.ser"))
     cap = folder / "captures"
-    has_tiles = top_sers or (cap.is_dir() and any(cap.glob("tile-*.ser")))
+    # Or only the laptop's stacks: the app can delete videos once stacked
+    # (2026-12-22).
+    has_tiles = top_sers or (cap.is_dir() and any(cap.glob("tile-*.ser"))) or stacked_tiles(folder)
     if not has_tiles:
         if not folder.name.endswith(NO_CAPTURE):
             new = folder.with_name(folder.name + NO_CAPTURE)
@@ -1251,7 +1259,8 @@ def update_log(data: Path, run: dict, folder: Path) -> tuple[dict, dict]:
     key = base_name(folder)
     e = log["runs"].setdefault(key, {})
     e["folder"] = folder.name
-    e["kind"] = ("simulated" if run.get("simulated") else "capture") if run.get("sers") else "no capture"
+    e["kind"] = ("simulated" if run.get("simulated") else "capture") \
+        if run.get("sers") or run.get("stacked_on_laptop") else "no capture"
     if not e.get("version") or e.get("version") == "?":  # a person's correction is kept
         e["version"] = run["version"]
         e["version_estimated"] = run["version_estimated"]

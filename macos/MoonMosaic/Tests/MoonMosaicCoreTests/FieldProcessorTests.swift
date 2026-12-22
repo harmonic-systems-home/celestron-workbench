@@ -15,7 +15,7 @@ private func standIns() throws -> (root: URL, tools: URL, run: URL) {
         echo "stack $(basename "$1") $4" >> "\(calls)"
         grep -q slow "$1" && exec sleep 20
         grep -q bad "$1" && { echo "broken video" >&2; exit 1; }
-        cp "$1" "$2"
+        cp "$1" "$2"; touch "$6"
         """,
         "stitch": """
         echo "stitch ${9:-}" >> "\(calls)"
@@ -108,6 +108,93 @@ func aTileShotAgainIsStackedAgain() async throws {
     p.captureEnds(in: run)
     await p.settle()
     #expect(calls(root).filter { $0 == "finish" }.count == 2 && p.runs[0].phase == .done)
+}
+
+@MainActor @Test(.timeLimit(.minutes(1)))
+func deleteOnceStackedTakesEachVideoWhoseStackIsMade() async throws {
+    let (root, tools, run) = try standIns()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let p = FieldProcessor(tools: tools, memory: 16 << 30)
+    p.keeping = .once
+    p.captureStarts(in: run, site: site, tiles: 2)
+    try save(0, "good", in: run, p)
+    try save(1, "bad", in: run, p)
+    await p.settle()
+    let fm = FileManager.default
+    #expect(FieldProcessor.keeping(of: run) == .once)
+    #expect(!fm.fileExists(atPath: run.appendingPathComponent("tile-0.ser").path))
+    #expect(fm.fileExists(atPath: run.appendingPathComponent("field/stacked/tile-0.tif").path))
+    // Not stacked: kept.
+    #expect(fm.fileExists(atPath: run.appendingPathComponent("tile-1.ser").path))
+    p.captureEnds(in: run)
+    await p.settle()
+    #expect(p.runs[0].phase == .done)
+}
+
+@MainActor @Test(.timeLimit(.minutes(1)))
+func whenSpaceRunsShortOnlyRunsMarkedSoLoseVideosUnlessKeptRunsToo() async throws {
+    let (root, tools, _) = try standIns()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let fm = FileManager.default
+    let (a, b, c) = (root.appendingPathComponent("a"), root.appendingPathComponent("b"), root.appendingPathComponent("c"))
+    for d in [a, b, c] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+    var free: Int64 = 1_000
+    let p = FieldProcessor(tools: tools, memory: 16 << 30)
+    p.freeSpace = { _ in free }
+    p.reserve = 100
+    // A 482 run kept, then two runs that may lose theirs.
+    for (folder, k) in [(a, FieldProcessor.VideoKeeping.keep), (b, .whenShort)] {
+        p.keeping = k
+        p.captureStarts(in: folder, site: site, tiles: 2)
+        try save(0, "good", in: folder, p)
+        try save(1, "good", in: folder, p)
+        p.captureEnds(in: folder)
+        await p.settle()
+    }
+    let videos = { (f: URL) in
+        ((try? fm.contentsOfDirectory(atPath: f.path)) ?? []).filter { $0.hasSuffix(".ser") }.sorted()
+    }
+    // Room enough: nothing goes.
+    p.captureStarts(in: c, site: site, tiles: 2)
+    p.tileStarts(0, in: c)
+    #expect(videos(a).count == 2 && videos(b).count == 2)
+    // Short by one video's worth (4 bytes each): b's oldest goes.
+    let old = Date().addingTimeInterval(-60)
+    try fm.setAttributes([.modificationDate: old], ofItemAtPath: b.appendingPathComponent("tile-1.ser").path)
+    free = 97
+    p.tileStarts(1, in: c)
+    #expect(videos(b) == ["tile-0.ser"] && videos(a).count == 2)
+    // Very short: the rest of b, never a.
+    free = 0
+    p.tileStarts(0, in: c)
+    #expect(videos(b).isEmpty && videos(a).count == 2)
+    #expect(p.deletableBytes(beside: c) == 0)
+    // Kept runs too: now a's go.
+    p.keeping = .whenShortAll
+    #expect(p.deletableBytes(beside: c) == 8)
+    p.tileStarts(0, in: c)
+    #expect(videos(a).isEmpty)
+    // The stacks stay, and each deletion is noted.
+    #expect(fm.fileExists(atPath: a.appendingPathComponent("field/stacked/tile-0.tif").path))
+    let notes = try String(contentsOf: b.appendingPathComponent("field/processing.txt"), encoding: .utf8)
+    #expect(notes.contains("tile-1.ser: video deleted for space"))
+}
+
+@MainActor @Test(.timeLimit(.minutes(1)))
+func aVideoNewerThanItsStackIsNeverDeleted() async throws {
+    let (root, tools, run) = try standIns()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let p = FieldProcessor(tools: tools, memory: 16 << 30)
+    p.keeping = .whenShort
+    p.captureStarts(in: run, site: site, tiles: 1)
+    try save(0, "good", in: run, p)
+    p.captureEnds(in: run)
+    await p.settle()
+    // Shot again, the new video not yet stacked: its old stack doesn't count.
+    let tif = run.appendingPathComponent("field/stacked/tile-0.tif")
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: tif.path)
+    #expect(!FieldProcessor.stackIsOf(run.appendingPathComponent("tile-0.ser")))
+    #expect(p.deletableBytes(beside: run) == 0)
 }
 
 /// The real programs on a copy of a real run, when asked for:

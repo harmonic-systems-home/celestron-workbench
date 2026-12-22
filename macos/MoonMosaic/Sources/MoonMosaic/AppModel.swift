@@ -48,6 +48,14 @@ final class AppModel {
             processor?.mode = FieldProcessor.Mode(rawValue: stackingMode) ?? .auto
         }
     }
+    /// What becomes of a video once stacked (FieldProcessor.VideoKeeping):
+    /// keep, whenShort, whenShortAll or once. Marks each run as it starts.
+    var videoKeeping: String {
+        didSet {
+            save()
+            processor?.keeping = FieldProcessor.VideoKeeping(rawValue: videoKeeping) ?? .keep
+        }
+    }
     /// Stacks and stitches beside the capture (ADR 0028); it outlives the
     /// connection, so the scope can go in while it works.
     private(set) var processor: FieldProcessor?
@@ -370,6 +378,7 @@ final class AppModel {
         exposureMs = d["exposureMs"] as? Double ?? 2
         gain = d["gain"] as? Int ?? 100
         stackingMode = d["stackingMode"] as? String ?? "auto"
+        videoKeeping = d["videoKeeping"] as? String ?? "keep"
         surveyExposureMs = d["surveyExposureMs"] as? Double ?? 100
         surveyGain = d["surveyGain"] as? Int ?? 300
         simulate = d["simulate"] as? Bool ?? false
@@ -399,6 +408,7 @@ final class AppModel {
             tools: Bundle.main.executableURL?.deletingLastPathComponent(),
             mode: FieldProcessor.Mode(rawValue: stackingMode) ?? .auto,
             say: { [weak self] in self?.say($0) }, finished: { [weak self] in self?.mosaicFinished($0) })
+        processor.keeping = FieldProcessor.VideoKeeping(rawValue: videoKeeping) ?? .keep
         self.processor = processor
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -420,7 +430,7 @@ final class AppModel {
         let d: [String: Any] = [
             "latitude": latitude, "longitude": longitude, "focalLengthMm": focalLengthMm,
             "overlap": overlap, "videoSeconds": videoSeconds, "keepFraction": keepFraction, "exposureMs": exposureMs,
-            "gain": gain, "stackingMode": stackingMode, "surveyExposureMs": surveyExposureMs, "surveyGain": surveyGain,
+            "gain": gain, "stackingMode": stackingMode, "videoKeeping": videoKeeping, "surveyExposureMs": surveyExposureMs, "surveyGain": surveyGain,
             "simulate": simulate, "simulatedCamera": simulatedCamera, "setHandController": setHandController, "paletteMode": paletteMode, "folder": folder.path,
             "searchPattern": searchPattern.rawValue, "searchStepDeg": searchStepDeg,
             "searchReachDeg": searchReachDeg, "testMode": testMode, "testAltitudeDeg": testAltitudeDeg, "searchSky": searchSky,
@@ -1703,8 +1713,18 @@ final class AppModel {
                 if case .done = $0 { return false } else { return true }
             }.count
         // 2026-11-19: the disk filled mid-run and the last tiles were lost.
-        let need = Int64(toShoot) * bytesPerTile()
-        if checkDisk, let free = freeBytes(at: runFolder), need > free {
+        var need = Int64(toShoot) * bytesPerTile()
+        var free = freeBytes(at: runFolder)
+        // Stacked videos that may go (2026-12-22): the capture then needs
+        // room only for the videos not yet stacked, and the stacks.
+        if let p = processor, p.keeping != .keep, p.available, p.mode != .off, !p.waitsForCapture {
+            p.reserve = 4 * bytesPerTile() + 1_000_000_000
+            need = min(need, p.reserve + Int64(toShoot) * 15_000_000)
+            free = free.map { $0 + p.deletableBytes(beside: runFolder) }
+        } else {
+            processor?.reserve = 0
+        }
+        if checkDisk, let free, need > free {
             diskFitSeconds = videoSecondsThatFit(toShoot, free: free)
             let shorter = diskFitSeconds.map { String(format: ", capture %.1f s of video per tile instead of %.1f s (all the tiles fit)", $0, videoSeconds) } ?? ""
             let text = String(
