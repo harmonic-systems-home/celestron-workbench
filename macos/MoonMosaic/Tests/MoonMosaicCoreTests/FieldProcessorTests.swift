@@ -21,7 +21,10 @@ private func standIns() throws -> (root: URL, tools: URL, run: URL) {
         echo "stitch ${9:-}" >> "\(calls)"
         echo '{"blur_arcsec": 2.5, "tiles_placed_by_images": 2}' > "$5"; touch "$3"
         """,
-        "finish": "echo finish >> \"\(calls)\"; touch \"${1%.tif}.jpg\"",
+        "finish": """
+        echo finish >> "\(calls)"; touch "${1%.tif}.jpg"
+        [ "$4" = --coverage ] && touch "$5"
+        """,
     ]
     for (name, text) in scripts {
         let url = tools.appendingPathComponent("cwb-moon-\(name)")
@@ -62,6 +65,8 @@ func tilesAreStackedDuringTheCaptureAndStitchedAfterIt() async throws {
     await p.settle()
     #expect(calls(root).suffix(2) == ["stitch 1", "finish"])
     #expect(results.count == 1 && results[0].phase == .done && results[0].result?.blurArcsec == 2.5)
+    // Kept for placing the craters at home: the finished sky is black.
+    #expect(FileManager.default.fileExists(atPath: run.appendingPathComponent("field/coverage.png").path))
     #expect(!p.busy)
 }
 

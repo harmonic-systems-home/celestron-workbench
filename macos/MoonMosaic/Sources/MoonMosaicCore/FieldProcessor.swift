@@ -253,7 +253,12 @@ public final class FieldProcessor {
 
         guard let k = index(folder) else { return }
         runs[k].phase = .finishing
-        args = [mosaic.path, "--record", out.appendingPathComponent("finish.json").path]
+        // The coverage too: the finished TIFF's sky is black, and without it
+        // the Moon's edge can't be told from where no tile reached (2026-12-21).
+        args = [
+            mosaic.path, "--record", out.appendingPathComponent("finish.json").path,
+            "--coverage", out.appendingPathComponent("coverage.png").path,
+        ]
         if let a = runs[k].first, let b = runs[k].last {
             let sky = Ephemeris.phase(at: a.addingTimeInterval(b.timeIntervalSince(a) / 2), from: runs[k].site)
             args += [
