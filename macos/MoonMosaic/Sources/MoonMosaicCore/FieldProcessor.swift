@@ -281,14 +281,21 @@ public final class FieldProcessor {
         // Marked first: a tile saved meanwhile asks for another.
         runs[k].built = true
         runs[k].phase = .stitching
-        let (out, name) = (runs[k].out, "Moon_\(folder.lastPathComponent)")
+        // Each mosaic of the run kept under its own name, as each shot of a
+        // tile is: Moon_<run>.tif, then Moon_<run>-2.tif after a redo, with
+        // stitch-2.json and so on (2026-12-22: the mosaic made before a
+        // redo was overwritten by the one after it).
+        let out = runs[k].out
+        let v = Self.nextVersion(in: out, run: folder.lastPathComponent)
+        let tag = v == 1 ? "" : "-\(v)"
+        let name = "Moon_\(folder.lastPathComponent)\(tag)"
         let mosaic = out.appendingPathComponent(name + ".tif")
-        let report = out.appendingPathComponent("stitch.json")
+        let report = out.appendingPathComponent("stitch\(tag).json")
         let leftOut = runs[k].leftOut
         let began = Date()
         var args = [
             folder.appendingPathComponent("session.ndjson").path, out.appendingPathComponent("stacked").path,
-            mosaic.path, "--report", report.path, "--placement", out.appendingPathComponent("placement.csv").path,
+            mosaic.path, "--report", report.path, "--placement", out.appendingPathComponent("placement\(tag).csv").path,
         ]
         if !leftOut.isEmpty { args += ["--leave-out", leftOut.map(String.init).joined(separator: ",")] }
         let stitched = await run("stitch", args, folder: folder, tile: nil)
@@ -300,8 +307,8 @@ public final class FieldProcessor {
         // The coverage too: the finished TIFF's sky is black, and without it
         // the Moon's edge can't be told from where no tile reached (2026-12-21).
         args = [
-            mosaic.path, "--record", out.appendingPathComponent("finish.json").path,
-            "--coverage", out.appendingPathComponent("coverage.png").path,
+            mosaic.path, "--record", out.appendingPathComponent("finish\(tag).json").path,
+            "--coverage", out.appendingPathComponent("coverage\(tag).png").path,
         ]
         if let a = runs[k].first, let b = runs[k].last {
             let sky = Ephemeris.phase(at: a.addingTimeInterval(b.timeIntervalSince(a) / 2), from: runs[k].site)
@@ -331,6 +338,17 @@ public final class FieldProcessor {
         guard runs[k].built else { return }
         runs[k].phase = .failed(what)
         say("\(what) (\(r.text)). The tiles are safe.")
+    }
+
+    /// The first mosaic number not yet used in `out` (1: no suffix).
+    static func nextVersion(in out: URL, run: String) -> Int {
+        let fm = FileManager.default
+        for v in 1... {
+            let tag = v == 1 ? "" : "-\(v)"
+            let names = ["Moon_\(run)\(tag).tif", "Moon_\(run)\(tag).jpg", "stitch\(tag).json"]
+            if !names.contains(where: { fm.fileExists(atPath: out.appendingPathComponent($0).path) }) { return v }
+        }
+        return 1
     }
 
     // MARK: Deleting stacked videos

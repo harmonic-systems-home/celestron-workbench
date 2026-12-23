@@ -120,6 +120,12 @@ func aTileShotAgainKeepsEveryShotsStack() async throws {
     #expect(p.runs[0].leftOut.isEmpty)
     #expect(calls(root).filter { $0 == "finish" }.count == 2 && p.runs[0].phase == .done)
     #expect(calls(root).filter { $0.hasPrefix("stitch") }.last == "stitch")
+    // Each mosaic kept: the one before the redo isn't overwritten.
+    let field = run.appendingPathComponent("field")
+    for f in ["Moon_run.tif", "Moon_run.jpg", "stitch.json", "coverage.png", "Moon_run-2.tif", "Moon_run-2.jpg", "stitch-2.json", "coverage-2.png"] {
+        #expect(fm.fileExists(atPath: field.appendingPathComponent(f).path), "\(f)")
+    }
+    #expect(p.runs[0].result?.picture.lastPathComponent == "Moon_run-2.jpg")
 }
 
 @MainActor @Test

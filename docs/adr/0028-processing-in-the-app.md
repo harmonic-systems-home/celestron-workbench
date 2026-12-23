@@ -39,3 +39,4 @@ A tile shot again used to reuse its video's name: the new video replaced the fir
 - **Every stack is kept.** Shooting a tile again no longer stops or drops the stacking of an earlier shot. A tile is left out of the stitch only when no shot of it could be stacked.
 - **The stitcher chooses** (`session::choose`): the latest shot, unless an earlier one has clearly more Moon (under 90% of its alignment places, from the stack's `.json`), or the later one has no stack. `stitch.json` lists the choices (`shots_chosen`). `moon_process.py` does the same at home, and stacks from the laptop's stack where the video was deleted.
 - **The preview** keeps showing the earlier shot when the new one is less than half as sharp.
+- **Every mosaic of a run is kept** too: the stitch after a redo writes `Moon_<run>-2.tif` (and `.jpg`, `stitch-2.json`, `placement-2.csv`, `finish-2.json`, `coverage-2.png`), never over the one before. The app shows the newest.
