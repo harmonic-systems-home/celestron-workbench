@@ -162,7 +162,7 @@ for run in runs {
         var stacks: [Int: QuickStack] = [:]
         var states: [Int: TileState] = [:]
         let t0 = Date()
-        for f in files {
+        for f in files.sorted() {  // a shot again (…-2.ser) after the first
             guard let id = Int(f.dropFirst(5).prefix(2)) else { continue }
             var s = QuickStack(keep: 8)
             for frame in try readSER(folder.appendingPathComponent(f), frames: maxFrames) { s.offer(frame) }

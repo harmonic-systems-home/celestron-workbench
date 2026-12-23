@@ -69,9 +69,11 @@ RUST_STITCHER = RUST_STACKER.with_name("cwb-moon-stitch")  # rust/crates/moon-st
 
 
 def load_session(folder: Path) -> tuple[dict, list[dict]]:
-    """The last plan and the captured tiles (the last line about each)."""
+    """The last plan and every finished shot of each tile since (a tile shot
+    again has a video of its own since 2026-12-22; choose_shots picks one).
+    Before that a shot again reused the name: the last of those counts."""
     plan = None
-    latest: dict[int, dict] = {}
+    shots: dict[int, list[dict]] = {}
     with open(folder / "session.ndjson") as f:
         for line in f:
             if not line.strip():
@@ -79,16 +81,15 @@ def load_session(folder: Path) -> tuple[dict, list[dict]]:
             r = json.loads(line)
             if r.get("type") == "plan":
                 plan = r
-                latest = {}
-            elif r.get("type") == "tile":
-                latest[r["id"]] = r
+                shots = {}
+            elif r.get("type") == "tile" and r.get("state") == "done":
+                same = [o for o in shots.get(r["id"], []) if o.get("file") != r.get("file")]
+                shots[r["id"]] = same + [r]
     if plan is None:
         sys.exit(f"No plan in {folder / 'session.ndjson'}.")
     planned = {t["id"]: t for t in plan["tiles"]}
     tiles = []
-    for tid, r in sorted(latest.items()):
-        if r.get("state") != "done":
-            continue
+    for tid, r in ((t, r) for t, rs in sorted(shots.items()) for r in rs):
         center = r.get("measured") or planned[tid]["center"]
         p = planned[tid]["center"]
         tiles.append({
@@ -277,6 +278,32 @@ def rust_stack(ser: Path, out: Path, share: float = 0.25) -> bool:
         print(f"\n  {ser.name}: {r.stderr.strip()}")
         out.unlink(missing_ok=True)
     return r.returncode == 0
+
+
+def choose_shots(stacked: list[tuple[dict, Path]]) -> list[tuple[dict, Path]]:
+    """One shot of each tile, as the Rust stitcher chooses (session.rs
+    choose): the latest, unless an earlier one has clearly more Moon (the
+    stacker's alignment places), as when a shot again at the limb caught
+    only sky (2026-12-22)."""
+    by_id: dict[int, list[tuple[dict, Path]]] = {}
+    for t, p in stacked:
+        by_id.setdefault(t["id"], []).append((t, p))
+    out = []
+    for tid, shots in by_id.items():
+        if len(shots) == 1:
+            out.append(shots[0])
+            continue
+        def places(p: Path) -> float | None:
+            j = p.with_suffix(".json")
+            return json.loads(j.read_text()).get("places") if j.exists() else None
+        pl = [places(p) for _, p in shots]
+        latest = len(shots) - 1
+        best = max(range(len(shots)), key=lambda k: (pl[k] if pl[k] is not None else -1, k))
+        pick = best if pl[latest] is not None and pl[best] and pl[latest] < 0.9 * pl[best] else latest
+        print(f"  Tile {tid}: shot {pick + 1} of {len(shots)} used (alignment places: {pl}).")
+        REPORT.setdefault("shots_chosen", []).append(f"tile {tid}: shot {pick + 1} of {len(shots)}")
+        out.append(shots[pick])
+    return out
 
 
 def frames_stacked(tile: int, out: Path) -> dict | None:
@@ -1131,6 +1158,17 @@ def main() -> None:
     for n, tile in enumerate(tiles, 1):
         ser = raw / tile["file"]
         out = work / "stacked" / (Path(tile["file"]).stem + ".tif")
+        if not out.exists() and not ser.exists():
+            # The video deleted on the laptop once stacked (2026-12-22): its
+            # stack from there.
+            field = next((d / "field" / "stacked" / out.name for d in (folder, raw)
+                          if (d / "field" / "stacked" / out.name).exists()), None)
+            if field is None:
+                print(f"\n  {tile['file']}: no video and no stack from the laptop; left out.")
+                continue
+            shutil.copy2(field, out)
+            if field.with_suffix(".json").exists():
+                shutil.copy2(field.with_suffix(".json"), out.with_suffix(".json"))
         stacked_it = out.exists()
         if not stacked_it and stacker != "quick":
             stacked_it = pss_stack(pss, ser, out, tile["share"]) if use_pss else rust_stack(ser, out, tile["share"])
@@ -1148,6 +1186,8 @@ def main() -> None:
     REPORT.update(tiles_stacked=len(tiles), tiles_planned=len(plan["tiles"]), stacker=how, quick_stacked=quick)
     counts = [frames_stacked(t["id"], p) for t, p in stacked] if stacker == "rust" else []
     REPORT.update(frames_stacked=[c for c in counts if c])
+    if args.stitcher != "rust":  # the Rust stitcher chooses for itself
+        stacked = choose_shots(stacked)
 
     mosaic = folder / f"Moon_{folder.name.removesuffix(' (no capture)')}.tif"
     if args.stitcher == "rust":

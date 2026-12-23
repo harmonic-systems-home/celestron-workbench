@@ -39,8 +39,9 @@ struct Args {
 
 fn main() -> Result<()> {
     let a = Args::parse();
-    let (plan, mut log) = session::read(&a.log)?;
-    log.retain(|t| !a.leave_out.contains(&t.id));
+    let (plan, mut shots) = session::read(&a.log)?;
+    shots.retain(|t| !a.leave_out.contains(&t.id));
+    let (log, shots_chosen) = session::choose(shots, &a.stacked);
     ensure!(!log.is_empty(), "no captured tiles in the session log");
     let started = Instant::now();
     let mut tiles: Vec<Tile> = log
@@ -54,6 +55,7 @@ fn main() -> Result<()> {
     tint_grey(&mut tiles);
     let placed = place::place(&tiles, &log, !a.rigid);
     let mut report = describe(&plan, &log, &placed);
+    report.shots_chosen = shots_chosen;
     if let Some(d) = detail(&log, &a.stacked, &placed) {
         let round = |v: f64| (v * 100.0).round() / 100.0;
         let scale = plan.calibration.arcsec_per_pixel;
@@ -265,6 +267,9 @@ fn print(r: &Report, n: usize, started: Instant) {
         );
     }
     let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    for s in &r.shots_chosen {
+        println!("  Shot again: {s}.");
+    }
     println!(
         "  {} pairs matched; {} agree; {} of {n} tiles placed by them.",
         r.pairs_matched, r.pairs_agree, r.tiles_placed_by_images

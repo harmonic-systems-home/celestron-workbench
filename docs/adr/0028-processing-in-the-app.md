@@ -30,3 +30,12 @@ A stacked tile is about 5 MB; its video about 700 MB. A whole Moon with the ASI6
 Each run is marked with the choice in force when it starts (`field/videos.txt`); runs without the mark are never touched. A video goes only when its stack (`.tif` and `.json`) is on disk and newer than the video, and it isn't waiting to be stacked; a failed stack keeps it. Each deletion is noted in that run's `processing.txt`. The disk check at Start then counts only the reserve and the stacks, against the free space plus what may go.
 
 What is lost: stacking again with a better stacker, and frame-level studies. The mosaic can still be stitched and finished again at home from `field/stacked/`; `moon_finish.py` treats such a run as a capture.
+
+## Amendment 2 (2026-12-22): every shot of a tile is kept
+
+A tile shot again used to reuse its video's name: the new video replaced the first, and the field processing dropped the first one's stack. On 2026-12-22 the redo of a tile at the limb caught only sky, and the good first shot was lost, leaving a notch in the mosaic (gaps earlier in the year had the same cause).
+
+- **A name for each shot:** `tile-49-r06-c05.ser`, then `tile-49-r06-c05-2.ser`, and so on (`MosaicSession.videoName`); a name is taken while its video or its stack exists.
+- **Every stack is kept.** Shooting a tile again no longer stops or drops the stacking of an earlier shot. A tile is left out of the stitch only when no shot of it could be stacked.
+- **The stitcher chooses** (`session::choose`): the latest shot, unless an earlier one has clearly more Moon (under 90% of its alignment places, from the stack's `.json`), or the later one has no stack. `stitch.json` lists the choices (`shots_chosen`). `moon_process.py` does the same at home, and stacks from the laptop's stack where the video was deleted.
+- **The preview** keeps showing the earlier shot when the new one is less than half as sharp.

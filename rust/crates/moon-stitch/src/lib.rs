@@ -62,4 +62,7 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colour_gains: Option<[f32; 3]>,
     pub orientation: String,
+    /// Which shot of each tile shot more than once was used, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub shots_chosen: Vec<String>,
 }

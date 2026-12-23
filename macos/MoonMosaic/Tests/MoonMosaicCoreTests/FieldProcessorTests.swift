@@ -84,30 +84,56 @@ func withLittleMemoryStackingWaitsForTheCapture() async throws {
     #expect(calls(root).count == 3)
 }
 
+@MainActor private func saveShot(_ id: Int, _ name: String, _ text: String, in run: URL, _ p: FieldProcessor) throws {
+    let url = run.appendingPathComponent(name)
+    try Data(text.utf8).write(to: url)
+    p.saved(id, video: url, frames: 40, captured: 100, at: Date(timeIntervalSince1970: 1_800_000_000))
+}
+
 @MainActor @Test(.timeLimit(.minutes(1)))
-func aTileShotAgainIsStackedAgain() async throws {
+func aTileShotAgainKeepsEveryShotsStack() async throws {
     let (root, tools, run) = try standIns()
     defer { try? FileManager.default.removeItem(at: root) }
     let p = FieldProcessor(tools: tools, memory: 16 << 30)
     p.captureStarts(in: run, site: site, tiles: 1)
-    try save(0, "slow", in: run, p)
+    try saveShot(0, "tile-0.ser", "slow", in: run, p)
     while calls(root).isEmpty { try await Task.sleep(for: .milliseconds(20)) }
-    // Shot again while its first video is being stacked: that stops.
+    // Shot again while the first is being stacked: that carries on.
     p.tileStarts(0, in: run)
-    await p.settle()
-    #expect(p.runs[0].stacked.isEmpty && p.runs[0].failed.isEmpty)
-    try save(0, "good", in: run, p)
+    try saveShot(0, "tile-0-2.ser", "good", in: run, p)
     p.captureEnds(in: run)
+    // Shot again after the mosaic was made: made again, every stack kept.
     await p.settle()
-    // And again after the mosaic was made: it is made again.
+    #expect(p.runs[0].asked == 1 && p.runs[0].stacked == [0])
     p.captureStarts(in: run, site: site, tiles: 1)
     #expect(p.runs[0].asked == 2)
     p.tileStarts(0, in: run)
+    p.tileStarts(0, in: run)  // a goto tried again: counted once
     #expect(p.runs[0].asked == 1)
-    try save(0, "good", in: run, p)
+    try saveShot(0, "tile-0-3.ser", "bad", in: run, p)
     p.captureEnds(in: run)
     await p.settle()
+    let stacked = run.appendingPathComponent("field/stacked")
+    let fm = FileManager.default
+    #expect(fm.fileExists(atPath: stacked.appendingPathComponent("tile-0-2.tif").path))
+    // A failed shot again doesn't leave the tile out: an earlier one stacked.
+    #expect(p.runs[0].leftOut.isEmpty)
     #expect(calls(root).filter { $0 == "finish" }.count == 2 && p.runs[0].phase == .done)
+    #expect(calls(root).filter { $0.hasPrefix("stitch") }.last == "stitch")
+}
+
+@MainActor @Test
+func eachShotOfATileHasItsOwnVideo() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shots-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir.appendingPathComponent("field/stacked"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let tile = Tile(id: 49, row: 6, column: 5, center: .init(x: 0, y: 0), pointing: .init(x: 0, y: 0))
+    #expect(MosaicSession.videoName(for: tile, in: dir) == "tile-49-r06-c05.ser")
+    try Data().write(to: dir.appendingPathComponent("tile-49-r06-c05.ser"))
+    #expect(MosaicSession.videoName(for: tile, in: dir) == "tile-49-r06-c05-2.ser")
+    // The second's video deleted for space, its stack kept: still taken.
+    try Data().write(to: dir.appendingPathComponent("field/stacked/tile-49-r06-c05-2.tif"))
+    #expect(MosaicSession.videoName(for: tile, in: dir) == "tile-49-r06-c05-3.ser")
 }
 
 @MainActor @Test(.timeLimit(.minutes(1)))

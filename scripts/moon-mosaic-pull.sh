@@ -2,7 +2,12 @@
 # Copies Moon Mosaic runs from the capture laptop into the data folder, and
 # with --free deletes from the laptop the runs whose copies check out.
 #
-#   scripts/moon-mosaic-pull.sh <data folder> [--free] [--older-than HOURS]
+#   scripts/moon-mosaic-pull.sh <data folder> [--small] [--free] [--older-than HOURS]
+#
+# --small copies everything but the videos (tile-*.ser): the laptop's
+# stacks, mosaic, logs and session, in about a minute, enough to stitch,
+# finish and publish. Run it first, then again without it (in the
+# background) for the videos; only that pass checks and frees.
 #
 # The laptop is $AUX_LISTENER_HOST (ssh); its save folder is read from the
 # app's settings there. Nothing in the data folder is overwritten: files
@@ -17,17 +22,19 @@
 # are small). 2026-11-25: 16 tiles needed 8 GB with 5.7 GB free.
 set -euo pipefail
 
-data="" free=0 older=12
+data="" free=0 older=12 small=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --free) free=1 ;;
+    --small) small=1 ;;
     --older-than) older="$2"; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) data="$1" ;;
   esac
   shift
 done
-[ -n "$data" ] && [ -d "$data" ] || { echo "usage: $0 <data folder> [--free] [--older-than HOURS]" >&2; exit 2; }
+[ -n "$data" ] && [ -d "$data" ] || { echo "usage: $0 <data folder> [--small] [--free] [--older-than HOURS]" >&2; exit 2; }
+[ "$small" = 1 ] && [ "$free" = 1 ] && { echo "--small never frees: the videos aren't copied." >&2; exit 2; }
 host="${AUX_LISTENER_HOST:?set AUX_LISTENER_HOST to the capture laptop (ssh)}"
 
 # Host names never reach the output.
@@ -57,6 +64,11 @@ while IFS='|' read -r name recent <&3; do
   [ -n "$name" ] || continue
   dest="$(dest_of "$name")"
   mkdir -p "$dest"
+  if [ "$small" = 1 ]; then
+    rsync -a --ignore-existing --exclude 'tile-*.ser' "$host:$remote/$name/" "$dest/" 2>&1 | quiet
+    echo "$name: all but the videos copied"
+    continue
+  fi
   rsync -a --ignore-existing "$host:$remote/$name/" "$dest/" 2>&1 | quiet
   # Anything the copy lacks or holds differently (by checksum).
   # (Lines starting "." are times or permissions only: the same contents.)

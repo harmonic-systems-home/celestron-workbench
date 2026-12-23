@@ -55,8 +55,12 @@ public final class FieldProcessor {
         /// Tiles the capture set out to shoot.
         public internal(set) var asked: Int
         var pending: [Video] = []
+        /// Tiles with a shot stacked, and with a shot that couldn't be (a
+        /// tile shot again can be both: every shot is kept, 2026-12-22).
         public internal(set) var stacked: Set<Int> = []
         public internal(set) var failed: Set<Int> = []
+        /// Tiles shot again in this capture, counted once.
+        var again: Set<Int> = []
         /// The first and last video's time (the session's clock).
         var first: Date?
         var last: Date?
@@ -66,7 +70,9 @@ public final class FieldProcessor {
         public internal(set) var result: Result?
 
         /// Tiles seen so far: no fewer than this will be stacked.
-        public var known: Int { stacked.count + failed.count + pending.count }
+        public var known: Int { stacked.union(failed).union(pending.map(\.id)).count }
+        /// Tiles no shot of which could be stacked: left out of the stitch.
+        public var leftOut: [Int] { failed.subtracting(stacked).sorted() }
         var out: URL { folder.appendingPathComponent("field") }
     }
 
@@ -131,6 +137,7 @@ public final class FieldProcessor {
         if let k = index(folder) {
             runs[k].capturing = true
             runs[k].asked = runs[k].known + tiles
+            runs[k].again = []
         } else {
             runs.append(Run(folder: folder, site: site, asked: tiles))
         }
@@ -140,18 +147,18 @@ public final class FieldProcessor {
         (saidReaping, saidStuck) = (false, false)
     }
 
-    /// A tile is about to be shot (again): what was made of its last video
-    /// goes, and nothing may be reading that file when the new one is saved.
+    /// A tile is about to be shot (again). A shot again has a video of its
+    /// own (MosaicSession.videoName), so the earlier shots and their stacks
+    /// stay: the stitcher chooses between them.
     public func tileStarts(_ id: Int, in folder: URL) {
         guard let k = index(folder) else { return }
-        let before = runs[k].known
-        runs[k].pending.removeAll { $0.id == id }
-        runs[k].stacked.remove(id)
-        runs[k].failed.remove(id)
-        runs[k].asked -= before - runs[k].known
-        if let c = current, c.folder == folder, c.id == id {
-            cancelled = true
-            c.process.terminate()
+        let r = runs[k]
+        if r.stacked.contains(id) || r.failed.contains(id) || r.pending.contains(where: { $0.id == id }),
+            !r.again.contains(id)
+        {
+            // Counted already, and again at the capture's start.
+            runs[k].again.insert(id)
+            runs[k].asked -= 1
         }
         reap(beside: folder)
     }
@@ -242,14 +249,14 @@ public final class FieldProcessor {
             [v.url.path, out.path, "--share", String(format: "%.4f", v.share), "--detail", detail.path],
             folder: folder, tile: v.id)
         guard let k = index(folder) else { return }
-        // Set aside meanwhile: the tile is being shot again.
-        let wanted = runs[k].pending.contains { $0.id == v.id && !r.cancelled }
+        // Stopped (the app is quitting): its stack is unfinished.
+        let wanted = !r.cancelled && runs[k].pending.contains { $0.url == v.url }
         guard wanted else {
             try? FileManager.default.removeItem(at: out)
             try? FileManager.default.removeItem(at: detail)
             return
         }
-        runs[k].pending.removeAll { $0.id == v.id }
+        runs[k].pending.removeAll { $0.url == v.url }
         runs[k].phase = .waiting
         if r.ok {
             runs[k].stacked.insert(v.id)
@@ -277,7 +284,7 @@ public final class FieldProcessor {
         let (out, name) = (runs[k].out, "Moon_\(folder.lastPathComponent)")
         let mosaic = out.appendingPathComponent(name + ".tif")
         let report = out.appendingPathComponent("stitch.json")
-        let leftOut = runs[k].failed.sorted()
+        let leftOut = runs[k].leftOut
         let began = Date()
         var args = [
             folder.appendingPathComponent("session.ndjson").path, out.appendingPathComponent("stacked").path,

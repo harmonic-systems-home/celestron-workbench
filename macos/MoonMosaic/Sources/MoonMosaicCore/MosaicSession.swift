@@ -1394,6 +1394,25 @@ public final class MosaicSession: @unchecked Sendable {
         return sharpness.indices.sorted { sharpness[$0] > sharpness[$1] }.prefix(keep).sorted()
     }
 
+    /// A new name for each shot of a tile: tile-07-r01-c02.ser, then
+    /// tile-07-r01-c02-2.ser and so on. A tile shot again never replaces the
+    /// first shot's video or its stack (2026-12-22: the redo of a tile at the
+    /// limb caught only sky, and the good first shot was lost); the
+    /// stitcher chooses between them.
+    static func videoName(for tile: Tile, in folder: URL) -> String {
+        let base = String(format: "tile-%02d-r%02d-c%02d", tile.id, tile.row, tile.column)
+        let fm = FileManager.default
+        for n in 1... {
+            let stem = n == 1 ? base : "\(base)-\(n)"
+            // The stack counts too: its video may have been deleted for space.
+            let taken = [stem + ".ser", "field/stacked/\(stem).tif", "field/stacked/\(stem).json"].contains {
+                fm.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }
+            if !taken { return stem + ".ser" }
+        }
+        return base + ".ser"
+    }
+
     /// One tile's video: recorded into memory, each frame's sharpness
     /// measured, then the sharpest `keepFraction` of them (at least 5, in
     /// their order) written to the SER while the mount moves on to the next
@@ -1406,7 +1425,7 @@ public final class MosaicSession: @unchecked Sendable {
         await finishPendingWrite(log: log)
         try camera.start()
         defer { camera.stop() }
-        let name = String(format: "tile-%02d-r%02d-c%02d.ser", tile.id, tile.row, tile.column)
+        let name = Self.videoName(for: tile, in: folder)
         var recorded: [(frame: Frame, sharpness: Double)] = []
         var stack = QuickStack(keep: 8)
         saving.begin(.product("tile \(tile.id) video"))
@@ -1448,7 +1467,13 @@ public final class MosaicSession: @unchecked Sendable {
                 onEvent(.saved(id, url, frames: frames, captured: captured))
             }
         )
-        stacks[tile.id] = stack
+        // A shot again that came out far less sharp (sky where the Moon was,
+        // 2026-12-22) doesn't take the first one's place in the preview.
+        if let old = stacks[tile.id], stack.bestSharpness < 0.5 * old.bestSharpness {
+            onEvent(.message("Tile \(tile.id): this shot is far less sharp than the one before (sky?); both are kept, and the preview shows the first."))
+        } else {
+            stacks[tile.id] = stack
+        }
         // Untracked, the mount holds still through the video, so one read
         // serves, taken against the Moon midway between the first and last
         // frames. Tracked, the mount follows the Moon, so the read is taken
