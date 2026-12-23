@@ -96,8 +96,9 @@ import moon_place
 import moon_xmp
 
 HOME_TZ = dt.timezone(dt.timedelta(hours=-8))  # the site's winter time, for names without a zone
-SUN_BEST, SUN_LOW, SUN_HIGH = 8.0, 1.5, 30.0  # degrees above the local horizon
+SUN_BEST, SUN_LOW, SUN_HIGH = 8.0, 4.0, 30.0  # degrees above the local horizon; below 4° even flat ground is striped with small shadows
 BASE_WEIGHT = 0.02
+EDGE_RAMP, FEATHER = 40, 10  # px at R 1600: a piece's claim fades over this from its edge; joins blend over this
 MIN_CRATERS = 30  # matched features for a piece to be placed
 # How far the craters may move a piece from where the ephemeris and its
 # limb put it: further, and the match (or the mosaic's stitch) is wrong.
@@ -676,7 +677,12 @@ def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, ou
             w = sun_weight(p.sun_alt) * p.foreshortening * p.res
             good = nd.binary_erosion(p.valid & p.real, iterations=6)
             usable = good & (p.sun_alt > SUN_LOW) & (p.sun_alt < SUN_HIGH)
-            w = nd.gaussian_filter(np.where(usable, w, 0), 10) * usable
+            # Fade each piece's claim towards the edge of what it can give
+            # (its coverage, the Sun's 4°), so the hand-over to the next
+            # night happens inside both and the feather has both to blend:
+            # cut at the edge, the join showed as a hard line.
+            ramp = np.clip(nd.distance_transform_edt(usable) / EDGE_RAMP, 0, 1)
+            w = nd.gaussian_filter(np.where(usable, w, 0), 10) * usable * ramp
         scores.append(w.astype(np.float32))
     scores = np.stack(scores)
     assign = scores.argmax(axis=0)
@@ -689,7 +695,7 @@ def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, ou
         m = (assign == i).astype(np.float32)
         if not m.any():
             continue
-        m = nd.gaussian_filter(m, 5) * (scores[i] > 0)
+        m = nd.gaussian_filter(m, FEATHER) * (scores[i] > 0)
         if i == 0:
             img = base.canvas
         else:
