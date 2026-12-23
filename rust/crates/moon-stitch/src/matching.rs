@@ -95,10 +95,20 @@ pub struct Link {
     pub score: f32,
 }
 
-/// A match may be this far from the log's shift, in pixels: the log is
-/// right to a minute or two of arc, and searched further a crescent's limb
-/// matches itself falsely.
-const REACH: f64 = 200.0;
+/// A match may be this far from the log's shift, in pixels, at least: the
+/// log is right to a minute or two of arc, and searched further a
+/// crescent's limb matches itself falsely. 200 px is two minutes with the
+/// ASI482MC but one with the ASI662MC: `reach` scales it to the camera
+/// (2026-12-22: the log was off by 150″ between two rows, and three rows
+/// were placed by the log alone).
+pub const REACH: f64 = 200.0;
+/// How far the log may be off between neighbours, in arcseconds.
+pub const REACH_ARCSEC: f64 = 180.0;
+
+/// The search reach in pixels for this scale (arcseconds a pixel).
+pub fn reach(arcsec_per_pixel: f64) -> f64 {
+    (REACH_ARCSEC / arcsec_per_pixel).max(REACH)
+}
 /// The least share of a frame two tiles must share, and the least agreement.
 const LEAST_SHARE: f64 = 0.06;
 const LEAST_SCORE: f32 = 0.5;
@@ -110,6 +120,7 @@ pub fn link(
     tiles: &[Tile],
     views: &[Views],
     logged: (f64, f64),
+    reach: f64,
 ) -> Option<Link> {
     let (a, b) = (&views[i].coarse, &views[j].coarse);
     let (ta, tb) = (&tiles[i], &tiles[j]);
@@ -118,7 +129,7 @@ pub fn link(
     let corner = (tb.left - ta.left, tb.top - ta.top);
     let to_cells = |d: f64, c: f64| ((d + c) / s).round() as isize;
     let (cx, cy) = (to_cells(logged.0, corner.0), to_cells(logged.1, corner.1));
-    let r = (REACH / s) as isize;
+    let r = (reach / s) as isize;
     let least = (LEAST_SHARE * (a.w * a.h) as f64) as usize;
     let (mut best, mut at) = (LEAST_SCORE, None);
     for dy in cy - r..=cy + r {

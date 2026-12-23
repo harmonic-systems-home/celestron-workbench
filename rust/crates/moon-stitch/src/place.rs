@@ -141,6 +141,9 @@ pub struct Placed {
     /// Tiles of sky alone, and others nothing matched (by index).
     pub sky: Vec<bool>,
     pub unmatched: Vec<bool>,
+    /// Matched to each other but to none of the largest group: placed as a
+    /// group by the log, so off by as much as the log is (2026-12-22).
+    pub apart: Vec<bool>,
     pub pairs_matched: usize,
     pub pairs_agree: usize,
     pub control_points: usize,
@@ -158,6 +161,11 @@ pub fn full_moon(quarter: &[Plane]) -> f32 {
 }
 
 pub fn place(tiles: &[Tile], log: &[Captured], warp: bool) -> Placed {
+    place_within(tiles, log, warp, crate::matching::REACH)
+}
+
+/// `place`, searching up to `reach` pixels from the log's shifts.
+pub fn place_within(tiles: &[Tile], log: &[Captured], warp: bool, reach: f64) -> Placed {
     let n = tiles.len();
     let views: Vec<Views> = tiles.par_iter().map(Views::of).collect();
     let quarter: Vec<Plane> = tiles.par_iter().map(|t| t.grey(4)).collect();
@@ -191,10 +199,10 @@ pub fn place(tiles: &[Tile], log: &[Captured], warp: bool) -> Placed {
     }
     let links: Vec<Link> = near
         .par_iter()
-        .filter_map(|&(i, j)| link(i, j, tiles, &views, logged(i, j)))
+        .filter_map(|&(i, j)| link(i, j, tiles, &views, logged(i, j), reach))
         .collect();
     let pairs_matched = links.len();
-    let (mut poses, matched, links) = rough(log, links, tiles[0].h as f64);
+    let (mut poses, matched, links, separate) = rough(log, links, tiles[0].h as f64);
 
     let mut pairs: Vec<Pair> = links
         .iter()
@@ -240,6 +248,7 @@ pub fn place(tiles: &[Tile], log: &[Captured], warp: bool) -> Placed {
     Placed {
         gains: gains(n, &pairs),
         unmatched: (0..n).map(|k| !matched[k] && !sky[k]).collect(),
+        apart: separate,
         sky,
         pairs_matched,
         pairs_agree: links.len(),
@@ -273,7 +282,11 @@ fn whole_overlap(l: &Link, tiles: &[Tile]) -> Vec<Pair> {
 
 /// Places from whole-overlap matches, false ones dropped; which tiles they
 /// reached; and the links that agree.
-fn rough(log: &[Captured], mut links: Vec<Link>, frame: f64) -> (Vec<Pose>, Vec<bool>, Vec<Link>) {
+fn rough(
+    log: &[Captured],
+    mut links: Vec<Link>,
+    frame: f64,
+) -> (Vec<Pose>, Vec<bool>, Vec<Link>, Vec<bool>) {
     let n = log.len();
     let logged: Vec<Place> = log.iter().map(|t| (t.logged.x, t.logged.y)).collect();
     // A false match disagrees by tens of pixels, a true one by a few (the
@@ -328,10 +341,12 @@ fn rough(log: &[Captured], mut links: Vec<Link>, frame: f64) -> (Vec<Pose>, Vec<
         }
     }
     links.retain(|l| matched[l.i] && matched[l.j]);
+    let apart = (0..n).map(|k| matched[k] && group[k] != main).collect();
     (
         at.into_iter().map(|(x, y)| Pose::at(x, y)).collect(),
         matched,
         links,
+        apart,
     )
 }
 

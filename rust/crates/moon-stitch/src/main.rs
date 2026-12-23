@@ -53,7 +53,8 @@ fn main() -> Result<()> {
         })
         .collect::<Result<_>>()?;
     tint_grey(&mut tiles);
-    let placed = place::place(&tiles, &log, !a.rigid);
+    let reach = cwb_moon_stitch::matching::reach(plan.calibration.arcsec_per_pixel);
+    let placed = place::place_within(&tiles, &log, !a.rigid, reach);
     let mut report = describe(&plan, &log, &placed);
     report.shots_chosen = shots_chosen;
     if let Some(d) = detail(&log, &a.stacked, &placed) {
@@ -194,10 +195,11 @@ fn describe(plan: &Plan, log: &[Captured], p: &Placed) -> Report {
         pairs_matched: p.pairs_matched,
         pairs_agree: p.pairs_agree,
         tiles_placed_by_images: (0..log.len())
-            .filter(|&k| !p.sky[k] && !p.unmatched[k])
+            .filter(|&k| !p.sky[k] && !p.unmatched[k] && !p.apart[k])
             .count(),
         sky_tiles: ids(&p.sky),
         unmatched: ids(&p.unmatched),
+        apart_from_the_rest: ids(&p.apart),
         control_points: p.control_points,
         overlap_off_median_px: median(&p.rigid_off) as f32,
         overlap_off_p95_px: p95(&p.rigid_off),
@@ -267,6 +269,12 @@ fn print(r: &Report, n: usize, started: Instant) {
         );
     }
     let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    if !r.apart_from_the_rest.is_empty() {
+        println!(
+            "  WARNING: tiles {} matched each other but none of the rest: placed together by the log, they may be off by its error.",
+            list(&r.apart_from_the_rest)
+        );
+    }
     for s in &r.shots_chosen {
         println!("  Shot again: {s}.");
     }

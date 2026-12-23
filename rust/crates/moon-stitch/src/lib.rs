@@ -41,6 +41,10 @@ pub struct Report {
     pub unmatched: Vec<u32>,
     pub covered_left_out: Vec<u32>,
     pub placed_from_log_alone: Vec<u32>,
+    /// Matched to each other but not to the rest: placed as a group by the
+    /// log, and off by as much as it is.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub apart_from_the_rest: Vec<u32>,
     pub control_points: usize,
     /// How far matched patches were apart (pixels) with the tiles placed
     /// rigidly: the air, and any error in the stacks.
