@@ -660,6 +660,30 @@ def masked_blur(img, mask, sigma):
     return nd.gaussian_filter(img * m, sigma) / np.maximum(nd.gaussian_filter(m, sigma), 1e-6)
 
 
+def fill_base(base: Piece, fills: list[Piece], R: int) -> None:
+    """Where the base has no picture (a tile never shot), another run of the
+    same night (pieces.json "base_fill"): the same Sun, so only its
+    brightness is matched, to the base's around the gap, and it is
+    feathered in over a few pixels."""
+    from scipy import ndimage as nd
+
+    for q in fills:
+        good = q.valid & q.real
+        gap = ~base.valid & good
+        if gap.sum() < 100:
+            continue
+        both = base.valid & base.real & good
+        sigma = 0.1 * R
+        gain = masked_blur(base.canvas, both, sigma) / np.maximum(masked_blur(q.canvas, both, sigma), 1e-6)
+        w = np.clip(nd.gaussian_filter(gap.astype(np.float32), 4) * 2, 0, 1) * good
+        w = np.where(gap, 1.0, np.where(base.valid, w, 0.0))
+        base.canvas = base.canvas * (1 - w) + q.canvas * np.clip(gain, 0.5, 2) * w
+        base.valid = base.valid | gap
+        base.real = base.real | gap
+        share = float(gap.sum() / max(1, (q.toward > 0.08).sum()))
+        print(f"{base.id}: where it has no picture, {q.id} fills in ({share:.2%} of the disc)")
+
+
 def build(lighting: str, base: Piece, pieces: list[Piece], R: int, size: int, out: Path) -> dict:
     import cv2
     import tifffile
@@ -1212,6 +1236,9 @@ def main() -> None:
             print(f"{p.id}: {n}")
     ok = placed
     base = next((p for p in ok if p.run == base_name), None) or max(ok, key=lambda p: p.face.lit_percent)
+    manifest = data / "Composite" / "pieces.json"
+    fill_names = json.loads(manifest.read_text()).get("base_fill", []) if manifest.exists() else []
+    fill_base(base, [p for p in ok if p.run in fill_names and p is not base], R)
     out = data / "Composite"
     out.mkdir(exist_ok=True)
     write_selenographic(ok, data, out, args.companions or args.redo_companions, args.redo_companions)
